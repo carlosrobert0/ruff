@@ -370,7 +370,7 @@ mod tests {
     use crossbeam::channel::unbounded;
     use lsp_server::{ErrorCode, Request};
     use lsp_types::{CompletionRequest, Request as _};
-    use ruff_db::system::TestSystem;
+    use ruff_db::system::{OsSystem, TestSystem};
     use serde_json::json;
 
     use super::{Action, Event, RequestAttempt, dispatch_request};
@@ -387,7 +387,7 @@ mod tests {
             PositionEncoding::default(),
             vec![],
             InitializationOptions::default(),
-            Arc::new(TestSystem::default()),
+            Arc::new(TestSystem::new(OsSystem::default())),
             ClientName::Other,
             true,
         )?;

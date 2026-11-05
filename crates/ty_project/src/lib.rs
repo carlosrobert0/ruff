@@ -123,7 +123,8 @@ pub struct Project {
     force_exclude_flag: bool,
 }
 
-/// Controls discovery of indexed project members, not imports or open-file analysis.
+/// Controls discovery of indexed project members.
+/// Disabling indexing still allows imports and analysis of eligible open files.
 #[derive(Default, Debug, Clone, PartialEq, Eq, get_size2::GetSize)]
 pub enum ProjectIndexing {
     /// Discover files beneath the project root, applying the project's file filters.
@@ -133,6 +134,20 @@ pub enum ProjectIndexing {
     Paths(Box<[SystemPathBuf]>),
     /// Keep indexed membership empty, including when files are opened or created.
     Disabled,
+}
+
+impl ProjectIndexing {
+    fn should_check_open_path(
+        &self,
+        path: &SystemPath,
+        project_root: &SystemPath,
+        filter: &ProjectFilesFilter<'_>,
+    ) -> bool {
+        match self {
+            Self::Disabled => filter.includes_file_for_fallback_project(path, project_root),
+            Self::ProjectRoot | Self::Paths(_) => filter.includes_file_for_workspace_project(path),
+        }
+    }
 }
 
 /// A progress reporter.
@@ -378,9 +393,16 @@ impl Project {
     /// the project's include and exclude settings as well as the paths that were passed to `ty check <paths>`.
     /// This means, that this method is an over-approximation of `Self::files` and may return `true` for paths
     /// that won't be included when checking the project because they're ignored in a `.gitignore` file.
-    pub fn is_file_included(self, db: &dyn Db, path: &SystemPath) -> IncludeResult {
+    fn is_file_included(self, db: &dyn Db, path: &SystemPath) -> IncludeResult {
         ProjectFilesFilter::from_project(db, self)
             .is_file_included(path, GlobFilterCheckMode::Adhoc)
+    }
+
+    /// Returns whether to check an explicitly opened system path.
+    pub fn should_check_open_path(self, db: &dyn Db, path: &SystemPath) -> bool {
+        let filter = ProjectFilesFilter::from_project(db, self);
+        self.indexing_mode(db)
+            .should_check_open_path(path, self.root(db), &filter)
     }
 
     fn is_directory_included(self, db: &dyn Db, path: &SystemPath) -> bool {

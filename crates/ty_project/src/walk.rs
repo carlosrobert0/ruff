@@ -40,6 +40,28 @@ impl<'a> ProjectFilesFilter<'a> {
         }
     }
 
+    /// Checks an open file using the project's indexing roots and source filters.
+    pub(crate) fn includes_file_for_workspace_project(&self, path: &SystemPath) -> bool {
+        self.is_file_included(path, GlobFilterCheckMode::Adhoc)
+            .is_included()
+    }
+
+    /// Accepts open files anywhere, applying the fallback's source filters within its project root.
+    pub(crate) fn includes_file_for_fallback_project(
+        &self,
+        path: &SystemPath,
+        project_root: &SystemPath,
+    ) -> bool {
+        if !path.starts_with(project_root) {
+            return true;
+        }
+
+        // The fallback has no indexing roots. Apply its source filters directly.
+        self.src_filter
+            .is_file_included(path, GlobFilterCheckMode::Adhoc)
+            .is_included()
+    }
+
     fn force_exclude(&self) -> bool {
         self.force_exclude
     }
