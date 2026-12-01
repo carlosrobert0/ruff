@@ -62,6 +62,10 @@ impl ModuleTokens<'_> {
     /// Loads the tokens, keeping their indexed module alive until the guard is dropped.
     pub fn load(&self, db: &dyn Db) -> ModuleTokensRef {
         let indexed = self.module.load(db).indexed;
+        // Only the caller that fills the cache reads the source here. Every caller
+        // already depends on `parsed_module`, so an edit invalidates the cached
+        // tokens even for queries that found them initialized. Vendored files
+        // are immutable.
         indexed.tokens.get_or_init(|| {
             let file = self.module.file;
             tracing::debug!("Reparsing `{}` for its tokens", file.path(db));
@@ -1073,6 +1077,7 @@ mod tests {
     };
     use crate::tests::TestDb;
     use crate::vendored::{VendoredFileSystemBuilder, VendoredPath};
+    use ruff_python_ast::token::TokenKind;
     use ruff_python_ast::{PySourceType, PythonVersion};
     use ruff_python_parser::{ParseOptions, parse_unchecked};
     use salsa::EventKind;
@@ -1250,6 +1255,29 @@ else:
         let updated = module_tokens(&db, python_file).load(&db);
         assert_eq!(&*updated, parse_unchecked(after, options).tokens());
         assert_eq!(&*tokens, eager.tokens());
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_token_reader_observes_edits_after_a_cache_hit() -> crate::system::Result<()> {
+        #[salsa::tracked(returns(copy))]
+        fn first_token_kind(db: &dyn Db, file: PythonFile<'_>) -> TokenKind {
+            module_tokens(db, file).load(db)[0].kind()
+        }
+
+        let mut db = TestDb::with_no_checked_files();
+        let path = "dependency.py";
+        db.write_file(path, "pass")?;
+        let file = system_path_to_file(&db, path).unwrap();
+        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+
+        // Warm the cache so the first tracked read depends on the parsed module alone.
+        let _ = module_tokens(&db, python_file).load(&db);
+        assert_eq!(first_token_kind(&db, python_file), TokenKind::Pass);
+
+        db.write_file(path, "42")?;
+        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        assert_eq!(first_token_kind(&db, python_file), TokenKind::Int);
         Ok(())
     }
 
