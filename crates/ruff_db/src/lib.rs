@@ -137,7 +137,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use crate::Db;
-    use crate::files::Files;
+    use crate::files::{File, Files};
     use crate::system::TestSystem;
     use crate::system::{DbWithTestSystem, System};
     use crate::vendored::VendoredFileSystem;
@@ -155,6 +155,7 @@ mod tests {
         system: TestSystem,
         vendored: VendoredFileSystem,
         events: Events,
+        skip_checking: bool,
     }
 
     impl TestDb {
@@ -172,7 +173,15 @@ mod tests {
                 system: TestSystem::default(),
                 vendored: VendoredFileSystem::default(),
                 events,
+                skip_checking: false,
                 files: Files::default(),
+            }
+        }
+
+        pub(crate) fn with_no_checked_files() -> Self {
+            Self {
+                skip_checking: true,
+                ..Self::new()
             }
         }
 
@@ -206,6 +215,10 @@ mod tests {
 
         fn files(&self) -> &Files {
             &self.files
+        }
+
+        fn should_check_file(&self, _file: File) -> bool {
+            !self.skip_checking
         }
     }
 

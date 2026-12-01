@@ -1,5 +1,5 @@
 use std::fmt::Formatter;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -18,17 +18,15 @@ use crate::source::{read_source_text, source_text};
 use crate::{Db, PythonFile};
 
 /// Returns the syntax tree and parse errors for `file`.
-/// Use [`module_tokens()`] to access the tokens from the same parse.
+/// Use [`module_tokens()`] to access its tokens.
 ///
 /// The query uses Ruff's error-resilient parser. That means that the parser always succeeds to produce an
 /// AST even if the file contains syntax errors. The parse errors
 /// are then accessible through [`ParsedSyntax::errors`].
 ///
-/// The query is only cached when the [`source_text()`] hasn't changed. This is because
-/// comparing two ASTs is a non-trivial operation and every offset change is directly
-/// reflected in the changed AST offsets.
-/// The other reason is that Ruff's AST doesn't implement `Eq` which Salsa requires
-/// for determining if a query result is unchanged.
+/// Salsa invalidates the result when the source or the decision to keep tokens changes.
+/// Comparing two ASTs would be expensive because every offset change is reflected in the
+/// AST. Ruff's AST also lacks the `Eq` implementation Salsa requires for this comparison.
 ///
 /// The eviction capacity of 200 was picked without any empirical evidence that it's optimal,
 /// instead it's a wild guess that it should be unlikely that incremental changes involve
@@ -44,8 +42,11 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     ParsedModule::new(source_file, python_version, parsed)
 }
 
-/// Returns the token stream for `file`. This shares the [`parsed_module()`] memo
-/// so callers can request both syntax and tokens without parsing twice.
+/// Returns a handle to the token stream for `file`, sharing the [`parsed_module()`] memo.
+///
+/// We keep tokens for notebooks and files that [`Db::should_check_file`] selects for
+/// diagnostics. For other files, the first [`ModuleTokens::load`] reparses the source
+/// and caches the tokens for the lifetime of the indexed module.
 pub fn module_tokens<'db>(db: &'db dyn Db, file: PythonFile<'db>) -> ModuleTokens<'db> {
     ModuleTokens {
         module: parsed_module(db, file),
@@ -60,9 +61,18 @@ pub struct ModuleTokens<'db> {
 impl ModuleTokens<'_> {
     /// Loads the tokens, keeping their indexed module alive until the guard is dropped.
     pub fn load(&self, db: &dyn Db) -> ModuleTokensRef {
-        ModuleTokensRef {
-            indexed: self.module.load(db).indexed,
-        }
+        let indexed = self.module.load(db).indexed;
+        indexed.tokens.get_or_init(|| {
+            let file = self.module.file;
+            tracing::debug!("Reparsing `{}` for its tokens", file.path(db));
+            // Parser error recovery can change the token stream, so lexing alone
+            // would not reproduce the tokens that correspond to this AST.
+            let source = source_text(db, file);
+            let options = parse_options(db, file, self.module.python_version);
+            let (_, tokens) = parse_unchecked(&source, options).into_parts();
+            tokens
+        });
+        ModuleTokensRef { indexed }
     }
 }
 
@@ -75,7 +85,10 @@ impl std::ops::Deref for ModuleTokensRef {
     type Target = Tokens;
 
     fn deref(&self) -> &Self::Target {
-        &self.indexed.tokens
+        self.indexed
+            .tokens
+            .get()
+            .expect("ModuleTokens::load initializes the tokens")
     }
 }
 
@@ -83,7 +96,15 @@ pub(super) fn disable_eviction(db: &mut dyn Db) {
     parsed_module::set_eviction_capacity(db, 0);
 }
 
-fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) -> Parsed<ModModule> {
+fn parse_options(db: &dyn Db, file: File, target_version: PythonVersion) -> ParseOptions {
+    ParseOptions::from(file.source_type(db)).with_target_version(target_version)
+}
+
+fn parsed_module_impl(
+    db: &dyn Db,
+    file: File,
+    target_version: PythonVersion,
+) -> Arc<indexed::IndexedModule> {
     // A bundled stub's AST is often enough for type inference. Only cache its decompressed
     // source if a caller asks for the text itself.
     let source = if file.path(db).is_vendored_path() {
@@ -91,20 +112,29 @@ fn parsed_module_impl(db: &dyn Db, file: File, target_version: PythonVersion) ->
     } else {
         source_text(db, file)
     };
-    let ty = file.source_type(db);
+    let options = parse_options(db, file, target_version);
 
-    let options = ParseOptions::from(ty).with_target_version(target_version);
-
-    // Notebooks parse each cell as an independent module so a syntax error confined to one cell is
-    // surfaced instead of being masked by a later cell's content. Regular files take the existing
-    // single-parse path.
+    // Each cell parses independently. Reparsing the concatenated source could
+    // let a later cell mask a syntax error in an earlier one.
     if let Some(notebook) = source.as_notebook() {
-        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
-    } else {
-        parse_unchecked(&source, options)
-            .try_into_module()
-            .expect("PySourceType always parses into a module")
+        return indexed::IndexedModule::new(parse_cells_unchecked(
+            &source,
+            notebook.cell_offsets().content_ranges(),
+            &options,
+        ));
     }
+
+    let (parsed, tokens) = if db.should_check_file(file) {
+        let (parsed, tokens) = parse_unchecked(&source, options).into_parts();
+        (parsed, OnceLock::from(tokens))
+    } else {
+        let (parsed, _) = parse_unchecked(&source, options).into_parts();
+        (parsed, OnceLock::new())
+    };
+    let module = parsed
+        .try_into_module()
+        .expect("PySourceType always parses into a module");
+    indexed::IndexedModule::from_parts(module, tokens)
 }
 
 pub fn parsed_string_annotation(
@@ -159,15 +189,14 @@ pub struct ParsedModule {
 }
 
 impl ParsedModule {
-    fn new(file: File, python_version: PythonVersion, parsed: Parsed<ModModule>) -> Self {
+    fn new(file: File, python_version: PythonVersion, parsed: Arc<indexed::IndexedModule>) -> Self {
         Self {
             file,
             python_version,
-            inner: Arc::new(ArcSwapOption::new(Some(indexed::IndexedModule::new(
-                parsed,
-            )))),
+            inner: Arc::new(ArcSwapOption::new(Some(parsed))),
         }
     }
+
     /// Loads a reference to the parsed module.
     ///
     /// Note that holding on to the reference will prevent garbage collection
@@ -177,11 +206,7 @@ impl ParsedModule {
             Some(parsed) => parsed,
             None => {
                 // Re-parse the file.
-                let parsed = indexed::IndexedModule::new(parsed_module_impl(
-                    db,
-                    self.file,
-                    self.python_version,
-                ));
+                let parsed = parsed_module_impl(db, self.file, self.python_version);
                 tracing::debug!(
                     "File `{}` was reparsed after being collected in the current Salsa revision",
                     self.file.path(db)
@@ -316,7 +341,7 @@ impl Drop for ParsedModuleGuard {
 }
 
 mod indexed {
-    use std::sync::Arc;
+    use std::sync::{Arc, OnceLock};
 
     use ruff_python_ast::token::Tokens;
     use ruff_python_ast::visitor::source_order::*;
@@ -328,7 +353,7 @@ mod indexed {
     pub struct IndexedModule {
         index: IndexedNodes,
         pub parsed: ParsedSyntax<ModModule>,
-        pub(super) tokens: Tokens,
+        pub(super) tokens: OnceLock<Tokens>,
     }
 
     /// Compact storage for the address and [`RootNodeKind`] of every indexed AST node.
@@ -662,6 +687,14 @@ mod indexed {
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
         pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
+            let (parsed, tokens) = parsed.into_parts();
+            Self::from_parts(parsed, OnceLock::from(tokens))
+        }
+
+        pub(super) fn from_parts(
+            parsed: ParsedSyntax<ModModule>,
+            tokens: OnceLock<Tokens>,
+        ) -> Arc<Self> {
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -669,7 +702,6 @@ mod indexed {
                 overflowed: false,
             };
 
-            let (parsed, tokens) = parsed.into_parts();
             let mut inner = Arc::new(IndexedModule {
                 parsed,
                 tokens,
@@ -1042,7 +1074,8 @@ mod tests {
     };
     use crate::tests::TestDb;
     use crate::vendored::{VendoredFileSystemBuilder, VendoredPath};
-    use ruff_python_ast::PythonVersion;
+    use ruff_python_ast::{PySourceType, PythonVersion};
+    use ruff_python_parser::{ParseOptions, parse_unchecked};
     use salsa::EventKind;
     use zip::CompressionMethod;
 
@@ -1072,6 +1105,7 @@ mod tests {
 
         let module = parsed_module(&db, file);
         let syntax = module.load(&db);
+        assert!(syntax.indexed.tokens.get().is_some());
         let tokens = module_tokens(&db, file).load(&db);
         assert!(std::sync::Arc::ptr_eq(&syntax.indexed, &tokens.indexed));
 
@@ -1083,18 +1117,34 @@ mod tests {
     }
 
     #[test]
-    fn python_ipynb_file() -> crate::system::Result<()> {
-        let mut db = TestDb::new();
+    fn unchecked_notebook_keeps_cell_tokens() -> crate::system::Result<()> {
+        let mut db = TestDb::with_no_checked_files();
         let path = SystemPath::new("test.ipynb");
-
-        db.write_file(path, "%timeit a = b")?;
+        db.write_file(
+            path,
+            r#"{
+                "cells": [
+                    {"cell_type": "code", "source": "%timeit a = b", "metadata": {}, "outputs": []},
+                    {"cell_type": "code", "source": "x = 1", "metadata": {}, "outputs": []}
+                ],
+                "metadata": {},
+                "nbformat": 4,
+                "nbformat_minor": 4
+            }"#,
+        )?;
 
         let file = system_path_to_file(&db, path).unwrap();
-
         let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
         let parsed = parsed_module(&db, file).load(&db);
 
         assert!(parsed.has_valid_syntax());
+        assert!(
+            parsed
+                .indexed
+                .tokens
+                .get()
+                .is_some_and(|tokens| !tokens.is_empty())
+        );
 
         Ok(())
     }
@@ -1135,7 +1185,7 @@ mod tests {
 
     #[test]
     fn vendored_file() {
-        let mut db = TestDb::new();
+        let mut db = TestDb::with_no_checked_files();
 
         let mut vendored_builder = VendoredFileSystemBuilder::new(CompressionMethod::Stored);
         vendored_builder
@@ -1162,6 +1212,8 @@ else:
 
         assert!(parsed.has_valid_syntax());
 
+        assert!(parsed.indexed.tokens.get().is_none());
+
         // Parsing alone leaves the source-text query unevaluated.
         db.clear_salsa_events();
         let _ = source_text(&db, file);
@@ -1170,6 +1222,36 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
+    }
+
+    #[test]
+    fn deferred_tokens_match_error_recovery_and_survive_edits() -> crate::system::Result<()> {
+        let mut db = TestDb::with_no_checked_files();
+        let path = "dependency.pyi";
+        let before = "def f(:\n    return 'x'  # comment\n";
+        let after = "x: int";
+        db.write_file(path, before)?;
+        let file = system_path_to_file(&db, path).unwrap();
+        let python_file = PythonFile::new(&db, file, PythonVersion::PY312);
+        let parsed = parsed_module(&db, python_file).load(&db);
+        assert!(parsed.has_invalid_syntax());
+        assert!(parsed.indexed.tokens.get().is_none());
+
+        let tokens = module_tokens(&db, python_file).load(&db);
+        let options =
+            ParseOptions::from(PySourceType::Stub).with_target_version(PythonVersion::PY312);
+        let eager = parse_unchecked(before, options.clone());
+        assert_eq!(parsed.errors(), eager.errors());
+        assert_eq!(&*tokens, eager.tokens());
+        let cached = module_tokens(&db, python_file).load(&db);
+        assert!(std::ptr::eq(&*tokens, &*cached));
+
+        db.write_file(path, after)?;
+        let python_file = PythonFile::new(&db, file, PythonVersion::PY312);
+        let updated = module_tokens(&db, python_file).load(&db);
+        assert_eq!(&*updated, parse_unchecked(after, options).tokens());
+        assert_eq!(&*tokens, eager.tokens());
+        Ok(())
     }
 
     #[test]

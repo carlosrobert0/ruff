@@ -2403,6 +2403,11 @@ pub(super) fn report_invalid_assignment<'db>(
     target_ty: Type,
     value_ty: Type<'db>,
 ) {
+    // Computing the diagnostic range can require reparsing an imported module for its tokens.
+    if !context.is_lint_enabled(&INVALID_ASSIGNMENT) {
+        return;
+    }
+
     let db = context.db();
     let definition_kind = definition.kind(context.db());
     let value_node = assignment_value_node(context, definition_kind);
