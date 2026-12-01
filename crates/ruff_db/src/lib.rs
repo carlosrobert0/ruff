@@ -144,6 +144,13 @@ mod tests {
 
     type Events = Arc<Mutex<Vec<salsa::Event>>>;
 
+    #[derive(Clone, Copy, Default, Eq, PartialEq)]
+    enum TokenPolicy {
+        #[default]
+        Retain,
+        Defer,
+    }
+
     /// Database that can be used for testing.
     ///
     /// Uses an in memory filesystem and it stubs out the vendored files by default.
@@ -155,7 +162,7 @@ mod tests {
         system: TestSystem,
         vendored: VendoredFileSystem,
         events: Events,
-        defer_tokens: bool,
+        token_policy: TokenPolicy,
     }
 
     impl TestDb {
@@ -173,14 +180,14 @@ mod tests {
                 system: TestSystem::default(),
                 vendored: VendoredFileSystem::default(),
                 events,
-                defer_tokens: false,
+                token_policy: TokenPolicy::Retain,
                 files: Files::default(),
             }
         }
 
         pub(crate) fn with_deferred_tokens() -> Self {
             Self {
-                defer_tokens: true,
+                token_policy: TokenPolicy::Defer,
                 ..Self::new()
             }
         }
@@ -218,7 +225,7 @@ mod tests {
         }
 
         fn should_retain_tokens(&self, _file: File) -> bool {
-            !self.defer_tokens
+            self.token_policy == TokenPolicy::Retain
         }
     }
 
