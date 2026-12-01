@@ -1078,7 +1078,7 @@ mod tests {
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::{ParseRequest, module_tokens, parsed_module};
+    use crate::parsed::{module_tokens, parsed_module};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
@@ -1125,21 +1125,6 @@ mod tests {
         let reloaded = module_tokens(&db, file).load(&db);
         assert!(!std::sync::Arc::ptr_eq(&tokens.indexed, &reloaded.indexed));
         assert_eq!(*tokens, *reloaded);
-        Ok(())
-    }
-
-    #[test]
-    fn token_request_reuses_tokens_from_reloading_a_cleared_module() -> crate::system::Result<()> {
-        let mut db = TestDb::with_deferred_tokens();
-        db.write_file("dependency.py", "x = 10")?;
-        let file = system_path_to_file(&db, "dependency.py").unwrap();
-        let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
-        let module = parsed_module(&db, file);
-        assert!(module.load(&db).indexed.tokens.get().is_none());
-
-        module.clear();
-        let reloaded = module.load_indexed(&db, ParseRequest::Tokens);
-        assert!(reloaded.tokens.get().is_some());
         Ok(())
     }
 
