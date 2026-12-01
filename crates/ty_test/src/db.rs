@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock};
 use tempfile::TempDir;
 use ty_module_resolver::ModuleGlobSetBuilder;
 use ty_python_core::program::ProgramSettings;
-use ty_python_core::{Db as _, ProgramFile, TestProgramDb};
+use ty_python_core::{ProgramFile, TestProgramDb};
 use ty_python_semantic::dependency::DependencyMetadata;
 use ty_python_semantic::lint::{LintRegistry, LintRegistryBuilder, LintStatus, RuleSelection};
 use ty_python_semantic::{
@@ -129,17 +129,17 @@ impl SourceDb for Db {
     fn files(&self) -> &Files {
         &self.files
     }
+
+    fn should_check_file(&self, file: File) -> bool {
+        !file.path(self).is_vendored_path()
+    }
 }
 
 #[salsa::db]
 impl ty_module_resolver::Db for Db {}
 
 #[salsa::db]
-impl ty_python_core::Db for Db {
-    fn should_check_file(&self, file: File) -> bool {
-        !file.path(self).is_vendored_path()
-    }
-}
+impl ty_python_core::Db for Db {}
 
 #[salsa::db]
 impl SemanticDb for Db {

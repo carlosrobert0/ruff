@@ -78,6 +78,13 @@ pub trait Db: salsa::Database {
     fn vendored(&self) -> &VendoredFileSystem;
     fn system(&self) -> &dyn System;
     fn files(&self) -> &Files;
+
+    /// Returns whether to check `file` for diagnostics.
+    ///
+    /// This runs during parsing, so it must not depend on [`parsed::parsed_module()`].
+    fn should_check_file(&self, _file: File) -> bool {
+        true
+    }
 }
 
 static MAX_PARALLELISM: OnceLock<NonZeroUsize> = OnceLock::new();

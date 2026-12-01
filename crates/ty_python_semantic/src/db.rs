@@ -154,14 +154,14 @@ pub(crate) mod tests {
         fn files(&self) -> &Files {
             &self.files
         }
-    }
 
-    #[salsa::db]
-    impl ty_python_core::Db for TestDb {
         fn should_check_file(&self, file: File) -> bool {
             !file.path(self).is_vendored_path()
         }
     }
+
+    #[salsa::db]
+    impl ty_python_core::Db for TestDb {}
 
     #[salsa::db]
     impl TestProgramDb for TestDb {

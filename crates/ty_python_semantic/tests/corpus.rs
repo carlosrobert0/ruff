@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, anyhow};
+use ruff_db::Db as _;
 use ruff_db::files::{File, Files, system_path_to_file};
 use ruff_db::system::{DbWithTestSystem, System, SystemPath, SystemPathBuf, TestSystem};
 use ruff_db::vendored::VendoredFileSystem;
@@ -15,7 +16,7 @@ use ty_python_semantic::{
 
 use ruff_db::diagnostic::Diagnostic;
 use test_case::test_case;
-use ty_python_core::{Db as _, ProgramFile, TestProgramDb};
+use ty_python_core::{ProgramFile, TestProgramDb};
 
 fn get_cargo_workspace_root() -> anyhow::Result<&'static SystemPath> {
     SystemPath::new(env!("CARGO_MANIFEST_DIR"))
@@ -190,17 +191,17 @@ impl ruff_db::Db for CorpusDb {
     fn files(&self) -> &Files {
         &self.files
     }
+
+    fn should_check_file(&self, file: File) -> bool {
+        !file.path(self).is_vendored_path()
+    }
 }
 
 #[salsa::db]
 impl ty_module_resolver::Db for CorpusDb {}
 
 #[salsa::db]
-impl ty_python_core::Db for CorpusDb {
-    fn should_check_file(&self, file: File) -> bool {
-        !file.path(self).is_vendored_path()
-    }
-}
+impl ty_python_core::Db for CorpusDb {}
 
 #[salsa::db]
 impl TestProgramDb for CorpusDb {
