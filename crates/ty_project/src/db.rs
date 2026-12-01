@@ -666,7 +666,17 @@ impl SemanticDb for ProjectDatabase {
 }
 
 #[salsa::db]
-impl ty_python_core::Db for ProjectDatabase {}
+impl ty_python_core::Db for ProjectDatabase {
+    fn should_check_file(&self, file: File) -> bool {
+        // Avoid creating a dependency on the `should_check_file` query for vendored files.
+        if file.path(self).is_vendored_path() {
+            return false;
+        }
+
+        self.project
+            .is_some_and(|_| crate::should_check_file(self, file))
+    }
+}
 
 #[salsa::db]
 impl SourceDb for ProjectDatabase {
@@ -680,16 +690,6 @@ impl SourceDb for ProjectDatabase {
 
     fn files(&self) -> &Files {
         &self.files
-    }
-
-    fn should_check_file(&self, file: File) -> bool {
-        // Avoid creating a dependency on the `should_check_file` query for vendored files.
-        if file.path(self).is_vendored_path() {
-            return false;
-        }
-
-        self.project
-            .is_some_and(|_| crate::should_check_file(self, file))
     }
 
     fn should_retain_tokens(&self, file: File) -> bool {
@@ -882,10 +882,6 @@ pub(crate) mod testing {
             &self.files
         }
 
-        fn should_check_file(&self, file: File) -> bool {
-            crate::should_check_file(self, file)
-        }
-
         fn should_retain_tokens(&self, file: File) -> bool {
             self.project().should_retain_tokens(self, file)
         }
@@ -895,7 +891,11 @@ pub(crate) mod testing {
     impl ty_module_resolver::Db for TestDb {}
 
     #[salsa::db]
-    impl ty_python_core::Db for TestDb {}
+    impl ty_python_core::Db for TestDb {
+        fn should_check_file(&self, file: ruff_db::files::File) -> bool {
+            crate::should_check_file(self, file)
+        }
+    }
 
     #[salsa::db]
     impl ty_python_semantic::Db for TestDb {

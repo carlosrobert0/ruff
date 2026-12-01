@@ -1,3 +1,4 @@
+use ruff_db::files::File;
 use ty_module_resolver::Db as ModuleResolverDb;
 
 #[cfg(any(test, feature = "testing"))]
@@ -5,7 +6,10 @@ use crate::program::{Program, ProgramSettings};
 
 /// Database giving access to semantic information about a Python program.
 #[salsa::db]
-pub trait Db: ModuleResolverDb {}
+pub trait Db: ModuleResolverDb {
+    /// Returns `true` if the file should be checked.
+    fn should_check_file(&self, file: File) -> bool;
+}
 
 #[cfg(any(test, feature = "testing"))]
 #[salsa::db]
@@ -103,14 +107,14 @@ pub(crate) mod tests {
         fn files(&self) -> &Files {
             &self.files
         }
+    }
 
+    #[salsa::db]
+    impl Db for TestDb {
         fn should_check_file(&self, file: File) -> bool {
             !file.path(self).is_vendored_path()
         }
     }
-
-    #[salsa::db]
-    impl Db for TestDb {}
 
     #[salsa::db]
     impl ModuleResolverDb for TestDb {}

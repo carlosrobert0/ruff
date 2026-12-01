@@ -17,7 +17,7 @@ use ruff_db::vendored::VendoredFileSystem;
 use ruff_python_parser::{Mode, ParseOptions, parse_unchecked};
 use ty_module_resolver::{Db as ModuleResolverDb, SearchPathSettings};
 use ty_python_core::program::{FallibleStrategy, ProgramSettings};
-use ty_python_core::{ProgramFile, TestProgramDb};
+use ty_python_core::{Db as _, ProgramFile, TestProgramDb};
 use ty_python_semantic::dependency::DependencyMetadata;
 use ty_python_semantic::lint::LintRegistry;
 use ty_python_semantic::types::check_types;
@@ -87,10 +87,6 @@ impl SourceDb for TestDb {
     fn files(&self) -> &Files {
         &self.files
     }
-
-    fn should_check_file(&self, file: File) -> bool {
-        !file.path(self).is_vendored_path()
-    }
 }
 
 impl DbWithTestSystem for TestDb {
@@ -107,7 +103,11 @@ impl DbWithTestSystem for TestDb {
 impl ModuleResolverDb for TestDb {}
 
 #[salsa::db]
-impl ty_python_core::Db for TestDb {}
+impl ty_python_core::Db for TestDb {
+    fn should_check_file(&self, file: File) -> bool {
+        !file.path(self).is_vendored_path()
+    }
+}
 
 #[salsa::db]
 impl SemanticDb for TestDb {

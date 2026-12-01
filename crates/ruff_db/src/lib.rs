@@ -79,18 +79,11 @@ pub trait Db: salsa::Database {
     fn system(&self) -> &dyn System;
     fn files(&self) -> &Files;
 
-    /// Returns whether to check `file` for diagnostics.
-    fn should_check_file(&self, _file: File) -> bool {
-        true
-    }
-
-    /// Returns whether to keep the tokens from the initial parse of `file`.
+    /// Returns whether to cache the tokens from the initial parse of `file`.
     ///
-    /// Databases can approximate [`Self::should_check_file`] when deciding which
-    /// files to check would require indexing the project. This runs during
-    /// parsing, so it must not depend on [`parsed::parsed_module()`].
-    fn should_retain_tokens(&self, file: File) -> bool {
-        self.should_check_file(file)
+    /// This runs during parsing, so it must not depend on [`parsed::parsed_module()`].
+    fn should_retain_tokens(&self, _file: File) -> bool {
+        true
     }
 }
 
@@ -162,7 +155,7 @@ mod tests {
         system: TestSystem,
         vendored: VendoredFileSystem,
         events: Events,
-        skip_checking: bool,
+        defer_tokens: bool,
     }
 
     impl TestDb {
@@ -180,14 +173,14 @@ mod tests {
                 system: TestSystem::default(),
                 vendored: VendoredFileSystem::default(),
                 events,
-                skip_checking: false,
+                defer_tokens: false,
                 files: Files::default(),
             }
         }
 
-        pub(crate) fn with_no_checked_files() -> Self {
+        pub(crate) fn with_deferred_tokens() -> Self {
             Self {
-                skip_checking: true,
+                defer_tokens: true,
                 ..Self::new()
             }
         }
@@ -224,8 +217,8 @@ mod tests {
             &self.files
         }
 
-        fn should_check_file(&self, _file: File) -> bool {
-            !self.skip_checking
+        fn should_retain_tokens(&self, _file: File) -> bool {
+            !self.defer_tokens
         }
     }
 

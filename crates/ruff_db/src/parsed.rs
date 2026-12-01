@@ -1114,8 +1114,8 @@ mod tests {
     }
 
     #[test]
-    fn unchecked_notebook_keeps_cell_tokens() -> crate::system::Result<()> {
-        let mut db = TestDb::with_no_checked_files();
+    fn notebook_always_keeps_cell_tokens() -> crate::system::Result<()> {
+        let mut db = TestDb::with_deferred_tokens();
         let path = SystemPath::new("test.ipynb");
         db.write_file(
             path,
@@ -1182,7 +1182,7 @@ mod tests {
 
     #[test]
     fn vendored_file() {
-        let mut db = TestDb::with_no_checked_files();
+        let mut db = TestDb::with_deferred_tokens();
 
         let mut vendored_builder = VendoredFileSystemBuilder::new(CompressionMethod::Stored);
         vendored_builder
@@ -1223,7 +1223,7 @@ else:
 
     #[test]
     fn deferred_tokens_match_error_recovery_and_survive_edits() -> crate::system::Result<()> {
-        let mut db = TestDb::with_no_checked_files();
+        let mut db = TestDb::with_deferred_tokens();
         let path = "dependency.pyi";
         let before = "def f(:\n    return 'x'  # comment\n";
         let after = "x: int";
@@ -1258,7 +1258,7 @@ else:
             module_tokens(db, file).load(db)[0].kind()
         }
 
-        let mut db = TestDb::with_no_checked_files();
+        let mut db = TestDb::with_deferred_tokens();
         let path = "dependency.py";
         db.write_file(path, "pass")?;
         let file = system_path_to_file(&db, path).unwrap();
