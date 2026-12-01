@@ -17,7 +17,7 @@ impl Tokens {
         Tokens { raw: tokens }
     }
 
-    /// Shrinks the token buffer to reduce excess capacity when caching the tokens.
+    /// Shrinks the capacity of the token buffer as much as possible.
     pub fn shrink_to_fit(&mut self) {
         self.raw.shrink_to_fit();
     }

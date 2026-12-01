@@ -407,6 +407,11 @@ impl<T> Parsed<T> {
         &self.tokens
     }
 
+    /// Releases excess capacity in the token buffer.
+    pub fn shrink_tokens_to_fit(&mut self) {
+        self.tokens.shrink_to_fit();
+    }
+
     /// Separates the tokens from the syntax tree and diagnostics.
     pub fn into_parts(self) -> (ParsedSyntax<T>, Tokens) {
         let parsed = Parsed {
