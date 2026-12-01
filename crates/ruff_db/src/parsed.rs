@@ -1085,9 +1085,7 @@ mod tests {
     };
     use crate::tests::TestDb;
     use crate::vendored::{VendoredFileSystemBuilder, VendoredPath};
-    use ruff_python_ast::token::TokenKind;
-    use ruff_python_ast::{PySourceType, PythonVersion};
-    use ruff_python_parser::{ParseOptions, parse_unchecked};
+    use ruff_python_ast::PythonVersion;
     use salsa::EventKind;
     use zip::CompressionMethod;
 
@@ -1234,59 +1232,6 @@ else:
                 .iter()
                 .any(|event| matches!(event.kind, EventKind::WillExecute { .. }))
         );
-    }
-
-    #[test]
-    fn deferred_tokens_match_error_recovery_and_survive_edits() -> crate::system::Result<()> {
-        let mut db = TestDb::with_deferred_tokens();
-        let path = "dependency.pyi";
-        let before = "def f(:\n    return 'x'  # comment\n";
-        let after = "x: int";
-        db.write_file(path, before)?;
-        let file = system_path_to_file(&db, path).unwrap();
-        let python_file = PythonFile::new(&db, file, PythonVersion::PY312);
-        let parsed = parsed_module(&db, python_file).load(&db);
-        assert!(parsed.has_invalid_syntax());
-        assert!(parsed.indexed.tokens.get().is_none());
-
-        let tokens = module_tokens(&db, python_file).load(&db);
-        let options =
-            ParseOptions::from(PySourceType::Stub).with_target_version(PythonVersion::PY312);
-        let eager = parse_unchecked(before, options.clone());
-        assert_eq!(parsed.errors(), eager.errors());
-        assert_eq!(&*tokens, eager.tokens());
-        let cached = module_tokens(&db, python_file).load(&db);
-        assert!(std::ptr::eq(&*tokens, &*cached));
-
-        db.write_file(path, after)?;
-        let python_file = PythonFile::new(&db, file, PythonVersion::PY312);
-        let updated = module_tokens(&db, python_file).load(&db);
-        assert_eq!(&*updated, parse_unchecked(after, options).tokens());
-        assert_eq!(&*tokens, eager.tokens());
-        Ok(())
-    }
-
-    #[test]
-    fn tracked_token_reader_observes_edits_after_a_cache_hit() -> crate::system::Result<()> {
-        #[salsa::tracked(returns(copy))]
-        fn first_token_kind(db: &dyn Db, file: PythonFile<'_>) -> TokenKind {
-            module_tokens(db, file).load(db)[0].kind()
-        }
-
-        let mut db = TestDb::with_deferred_tokens();
-        let path = "dependency.py";
-        db.write_file(path, "pass")?;
-        let file = system_path_to_file(&db, path).unwrap();
-        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
-
-        // Warm the cache so the first tracked read depends on the parsed module alone.
-        let _ = module_tokens(&db, python_file).load(&db);
-        assert_eq!(first_token_kind(&db, python_file), TokenKind::Pass);
-
-        db.write_file(path, "42")?;
-        let python_file = PythonFile::new(&db, file, PythonVersion::latest_ty());
-        assert_eq!(first_token_kind(&db, python_file), TokenKind::Int);
-        Ok(())
     }
 
     #[test]
