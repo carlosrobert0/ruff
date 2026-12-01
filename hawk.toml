@@ -129,7 +129,7 @@ reason = "preserves the public parser and linter target-version accessor pair"
 [[override]]
 lint = "hawk::unnecessary_public"
 crate = "ruff_python_parser"
-item = "Parsed::<T>::has_no_syntax_errors"
+item = "Parsed::<T, S>::has_no_syntax_errors"
 kind = "inherent_method"
 level = "expect"
 reason = "preserves the public syntax-validity predicate API"
@@ -417,7 +417,7 @@ reason = "downstream parser clients can consume a parse error into its error kin
 [[override]]
 lint = "hawk::dead_public"
 crate = "ruff_python_parser"
-item = "Parsed::<T>::as_result"
+item = "Parsed::<T, S>::as_result"
 kind = "inherent_method"
 level = "expect"
 reason = "downstream parser clients retain borrowed result conversion"

@@ -390,24 +390,40 @@ pub fn parse_cells_unchecked(
     }
 }
 
-/// Represents the parsed source code.
+/// The parsed syntax tree and diagnostics without the token stream.
+pub type ParsedSyntax<T> = Parsed<T, ()>;
+
+/// Represents the parsed source code, including its tokens by default.
 #[derive(Debug, PartialEq, Clone, get_size2::GetSize)]
-pub struct Parsed<T> {
+pub struct Parsed<T, TokenStream = Tokens> {
     syntax: T,
-    tokens: Tokens,
+    tokens: TokenStream,
     errors: Vec<ParseError>,
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
 }
 
 impl<T> Parsed<T> {
-    /// Returns the syntax node represented by this parsed output.
-    pub fn syntax(&self) -> &T {
-        &self.syntax
-    }
-
     /// Returns all the tokens for the parsed output.
     pub fn tokens(&self) -> &Tokens {
         &self.tokens
+    }
+
+    /// Separates the tokens from the syntax tree and diagnostics.
+    pub fn into_parts(self) -> (ParsedSyntax<T>, Tokens) {
+        let parsed = Parsed {
+            syntax: self.syntax,
+            errors: self.errors,
+            unsupported_syntax_errors: self.unsupported_syntax_errors,
+            tokens: (),
+        };
+        (parsed, self.tokens)
+    }
+}
+
+impl<T, S> Parsed<T, S> {
+    /// Returns the syntax node represented by this parsed output.
+    pub fn syntax(&self) -> &T {
+        &self.syntax
     }
 
     /// Returns a list of syntax errors found during parsing.
@@ -469,7 +485,7 @@ impl<T> Parsed<T> {
     ///
     /// Note that any [`unsupported_syntax_errors`](Parsed::unsupported_syntax_errors) will not
     /// cause [`Err`] to be returned.
-    pub fn as_result(&self) -> Result<&Parsed<T>, &[ParseError]> {
+    pub fn as_result(&self) -> Result<&Self, &[ParseError]> {
         if self.has_valid_syntax() {
             Ok(self)
         } else {
@@ -482,7 +498,7 @@ impl<T> Parsed<T> {
     ///
     /// Note that any [`unsupported_syntax_errors`](Parsed::unsupported_syntax_errors) will not
     /// cause [`Err`] to be returned.
-    fn into_result(self) -> Result<Parsed<T>, ParseError> {
+    fn into_result(self) -> Result<Self, ParseError> {
         if self.has_valid_syntax() {
             Ok(self)
         } else {
@@ -491,15 +507,10 @@ impl<T> Parsed<T> {
     }
 }
 
-impl Parsed<Mod> {
-    /// Attempts to convert the [`Parsed<Mod>`] into a [`Parsed<ModModule>`].
-    ///
-    /// This method checks if the `syntax` field of the output is a [`Mod::Module`]. If it is, the
-    /// method returns [`Some(Parsed<ModModule>)`] with the contained module. Otherwise, it
-    /// returns [`None`].
-    ///
-    /// [`Some(Parsed<ModModule>)`]: Some
-    pub fn try_into_module(self) -> Option<Parsed<ModModule>> {
+impl<S> Parsed<Mod, S> {
+    /// Returns the parsed module if the root is a [`Mod::Module`], preserving
+    /// the diagnostics and any retained tokens.
+    pub fn try_into_module(self) -> Option<Parsed<ModModule, S>> {
         match self.syntax {
             Mod::Module(module) => Some(Parsed {
                 syntax: module,
@@ -511,14 +522,9 @@ impl Parsed<Mod> {
         }
     }
 
-    /// Attempts to convert the [`Parsed<Mod>`] into a [`Parsed<ModExpression>`].
-    ///
-    /// This method checks if the `syntax` field of the output is a [`Mod::Expression`]. If it is,
-    /// the method returns [`Some(Parsed<ModExpression>)`] with the contained expression.
-    /// Otherwise, it returns [`None`].
-    ///
-    /// [`Some(Parsed<ModExpression>)`]: Some
-    fn try_into_expression(self) -> Option<Parsed<ModExpression>> {
+    /// Returns the parsed expression if the root is a [`Mod::Expression`],
+    /// preserving the diagnostics and any retained tokens.
+    fn try_into_expression(self) -> Option<Parsed<ModExpression, S>> {
         match self.syntax {
             Mod::Module(_) => None,
             Mod::Expression(expression) => Some(Parsed {
@@ -531,7 +537,7 @@ impl Parsed<Mod> {
     }
 }
 
-impl Parsed<ModModule> {
+impl<S> Parsed<ModModule, S> {
     /// Returns the module body contained in this parsed output as a [`Suite`].
     pub fn suite(&self) -> &Suite {
         &self.syntax.body

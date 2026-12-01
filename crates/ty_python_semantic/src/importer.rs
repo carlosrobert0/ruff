@@ -13,7 +13,7 @@ The main differences here are:
 use rustc_hash::FxHashMap;
 
 use ruff_db::PythonFile;
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::{ModuleTokensRef, ParsedModuleRef, module_tokens, parsed_module};
 
 use crate::types::Type;
 use crate::{Db, SemanticModel};
@@ -21,7 +21,6 @@ use ruff_db::source::{SourceText, source_text};
 use ruff_diagnostics::Edit;
 use ruff_python_ast as ast;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::token::Tokens;
 use ruff_python_codegen::Stylist;
 use ruff_python_importer::Insertion;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -40,7 +39,7 @@ pub struct Importer<'a> {
     /// The parsed module ref.
     parsed: &'a ParsedModuleRef,
     /// The tokens representing the Python AST.
-    tokens: &'a Tokens,
+    tokens: ModuleTokensRef,
     /// The source code for `file`.
     source: SourceText,
     /// The cached source style for formatting inserted code.
@@ -58,15 +57,16 @@ impl<'a> Importer<'a> {
     /// Source style and top-level imports are cached per file, so callers
     /// can construct an importer without rescanning the source or AST.
     pub fn new(db: &'a dyn Db, file: ProgramFile<'a>, parsed: &'a ParsedModuleRef) -> Self {
-        let imports = top_level_imports(db, file.python_file(db));
+        let python_file = file.python_file(db);
+        let imports = top_level_imports(db, python_file);
 
         Self {
             db,
             file,
             parsed,
-            tokens: parsed.tokens(),
+            tokens: module_tokens(db, python_file).load(db),
             source: source_text(db, file.file(db)),
-            stylist: stylist(db, file.python_file(db)),
+            stylist: stylist(db, python_file),
             imports,
         }
     }
@@ -192,7 +192,7 @@ impl<'a> Importer<'a> {
             }
             ImportResponseKind::Partial => {
                 let import = if let Some(insertion) =
-                    Insertion::existing_import(response.import.stmt, self.tokens)
+                    Insertion::existing_import(response.import.stmt, &self.tokens)
                 {
                     insertion.into_edit(member)
                 } else {
@@ -506,9 +506,9 @@ impl<'a> Importer<'a> {
 /// Detects source style once per file revision, shared by diagnostics and IDE features.
 #[salsa::tracked(returns(ref), no_eq)]
 fn stylist(db: &dyn Db, file: PythonFile<'_>) -> Stylist<'static> {
-    let parsed = parsed_module(db, file).load(db);
+    let tokens = module_tokens(db, file).load(db);
     let source = source_text(db, file.file(db));
-    Stylist::from_tokens(parsed.tokens(), &source).into_owned()
+    Stylist::from_tokens(&tokens, &source).into_owned()
 }
 
 #[salsa::tracked(returns(ref), no_eq, heap_size=ruff_memory_usage::heap_size)]

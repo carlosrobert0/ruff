@@ -4,7 +4,7 @@ use std::collections::{BinaryHeap, binary_heap};
 use ty_python_semantic::ProgramEnvironment;
 
 use compact_str::{CompactString, CompactStringExt};
-use ruff_db::parsed::{ParsedModuleRef, parsed_module};
+use ruff_db::parsed::{ParsedModuleRef, module_tokens, parsed_module};
 use ruff_db::source::{SourceText, source_text};
 use ruff_diagnostics::Edit;
 use ruff_python_ast::find_node::{CoveringNode, covering_node};
@@ -41,11 +41,13 @@ pub fn completion<'db>(
     offset: TextSize,
 ) -> Vec<Completion<'db>> {
     let program_file = file;
-    let parsed = parsed_module(db, file.python_file(db)).load(db);
+    let python_file = file.python_file(db);
+    let parsed = parsed_module(db, python_file).load(db);
+    let tokens = module_tokens(db, python_file).load(db);
     let file = file.file(db);
     let source = source_text(db, file);
 
-    let Some(context) = Context::new(db, program_file, &parsed, &source, offset) else {
+    let Some(context) = Context::new(db, program_file, &parsed, &tokens, &source, offset) else {
         return vec![];
     };
     let model = SemanticModel::new(db, program_file);
@@ -804,10 +806,11 @@ impl<'m> Context<'m> {
         db: &'_ dyn Db,
         file: ProgramFile<'_>,
         parsed: &'m ParsedModuleRef,
+        tokens: &'m Tokens,
         source: &'m SourceText,
         offset: TextSize,
     ) -> Option<Context<'m>> {
-        let cursor = ContextCursor::new(parsed, source, offset);
+        let cursor = ContextCursor::new(parsed, tokens, source, offset);
         if cursor.is_in_comment() {
             return None;
         }
@@ -884,9 +887,7 @@ impl<'m> Context<'m> {
 /// This includes text that was typed and the cursor's
 /// byte offset in the source code.
 ///
-/// The lifetime parameter `'m` refers to the shorter of the following
-/// lifetimes: the parsed module the cursor is in and the actual bytes
-/// making up the source file containing the cursor.
+/// The cursor borrows the parsed module, its tokens, and its source for `'m`.
 struct ContextCursor<'m> {
     /// The parsed module containing the cursor.
     parsed: &'m ParsedModuleRef,
@@ -902,6 +903,8 @@ struct ContextCursor<'m> {
     /// When empty, this is just an empty range at the
     /// position of the cursor.
     range: TextRange,
+    /// All tokens in the module.
+    tokens: &'m Tokens,
     /// The tokens that appear before the cursor.
     tokens_before: &'m [Token],
     /// The covering node based on `parsed` and `range`.
@@ -942,10 +945,11 @@ impl<'m> ContextCursor<'m> {
     /// Returns information about the context of the cursor.
     fn new(
         parsed: &'m ParsedModuleRef,
+        tokens: &'m Tokens,
         source: &'m SourceText,
         offset: TextSize,
     ) -> ContextCursor<'m> {
-        let tokens_before = tokens_start_before(parsed.tokens(), offset);
+        let tokens_before = tokens_start_before(tokens, offset);
         let Some(range) = ContextCursor::find_typed_text_range(tokens_before, offset) else {
             let range = TextRange::empty(offset);
             let covering_node = covering_node(parsed.syntax().into(), range);
@@ -955,6 +959,7 @@ impl<'m> ContextCursor<'m> {
                 typed: None,
                 offset,
                 range,
+                tokens,
                 tokens_before,
                 covering_node,
             };
@@ -973,6 +978,7 @@ impl<'m> ContextCursor<'m> {
             typed: Some(text),
             offset,
             range,
+            tokens,
             tokens_before,
             covering_node,
         }
@@ -1090,8 +1096,7 @@ impl<'m> ContextCursor<'m> {
     }
 
     fn next_token_is_open_parenthesis(&self) -> bool {
-        self.parsed
-            .tokens()
+        self.tokens
             .at_offset(self.offset)
             .last()
             .is_some_and(|token| token.kind() == TokenKind::Lpar)
@@ -1198,15 +1203,13 @@ impl<'m> ContextCursor<'m> {
         parent: AnyNodeRef,
     ) -> impl Iterator<Item = &Token> {
         let right_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .in_range(TextRange::new(range.end(), parent.end()))
             .iter()
             .filter(|token| !token.kind().is_trivia())
             .take_while(|token| token.kind() == TokenKind::Rpar);
         let left_parentheses = self
-            .parsed
-            .tokens()
+            .tokens
             .before(range.start())
             .iter()
             .rev()
@@ -1264,8 +1267,7 @@ impl<'m> ContextCursor<'m> {
         }
 
         let Some(next) = self
-            .parsed
-            .tokens()
+            .tokens
             .after(self.offset)
             .iter()
             .find(|token| !token.kind().is_trivia())
@@ -1320,8 +1322,7 @@ impl<'m> ContextCursor<'m> {
         if token.kind() == TokenKind::Newline
             || token.end() >= start
             || self
-                .parsed
-                .tokens()
+                .tokens
                 .in_range(TextRange::new(token.end(), start))
                 .iter()
                 .any(|token| !token.kind().is_trivia())
