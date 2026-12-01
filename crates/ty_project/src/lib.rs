@@ -624,9 +624,16 @@ impl Project {
         removed
     }
 
-    pub fn set_included_paths(self, db: &mut dyn Db, paths: Vec<SystemPathBuf>) {
+    pub fn set_included_paths(self, db: &mut dyn Db, mut paths: Vec<SystemPathBuf>) {
         tracing::debug!("Setting included paths: {paths}", paths = paths.len());
 
+        // The walker resolves relative paths, but inclusion checks compare them
+        // directly with the absolute paths stored on files.
+        for path in &mut paths {
+            if !path.is_absolute() {
+                *path = SystemPath::absolute(path.as_path(), db.system().current_directory());
+            }
+        }
         self.set_included_paths_list(db).to(paths);
         self.reload_files(db);
     }
@@ -1260,12 +1267,12 @@ mod tests {
             "test",
             SystemPathBuf::from("/project"),
         ));
-        db.write_file("/project/main.py", "import dependency")?;
+        db.write_file("/project/src/main.py", "import dependency")?;
         db.write_file("/project/dependency.py", "x = 1")?;
-        let main = system_path_to_file(&db, "/project/main.py")?;
+        let main = system_path_to_file(&db, "/project/src/main.py")?;
         let dependency = system_path_to_file(&db, "/project/dependency.py")?;
         let project = db.project();
-        project.set_included_paths(&mut db, vec!["/project/main.py".into()]);
+        project.set_included_paths(&mut db, vec!["project/src".into()]);
 
         for file in [main, dependency] {
             parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
