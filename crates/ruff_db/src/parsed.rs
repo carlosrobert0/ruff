@@ -44,9 +44,9 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
 
 /// Returns a handle to the token stream for `file`, sharing the [`parsed_module()`] memo.
 ///
-/// We keep tokens for notebooks and files that [`Db::should_check_file`] selects for
-/// diagnostics. For other files, the first [`ModuleTokens::load`] reparses the source
-/// and caches the tokens for the lifetime of the indexed module.
+/// We keep tokens for notebooks and files selected by [`Db::should_retain_tokens`].
+/// For other files, the first [`ModuleTokens::load`] reparses the source and caches
+/// the tokens for the lifetime of the indexed module.
 pub fn module_tokens<'db>(db: &'db dyn Db, file: PythonFile<'db>) -> ModuleTokens<'db> {
     ModuleTokens {
         module: parsed_module(db, file),
@@ -128,7 +128,7 @@ fn parsed_module_impl(
             .try_into_module()
             .expect("PySourceType always parses into a module")
     };
-    let retain_tokens = source.is_notebook() || db.should_check_file(file);
+    let retain_tokens = source.is_notebook() || db.should_retain_tokens(file);
     indexed::IndexedModule::new(parsed, retain_tokens)
 }
 

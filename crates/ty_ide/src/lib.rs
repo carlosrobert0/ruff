@@ -507,22 +507,6 @@ mod tests {
         pub(super) source: SourceText,
     }
 
-    impl Cursor {
-        /// Open the cursor file after writing all the sources. Parsing it can
-        /// trigger the first scan of the project's files.
-        fn open(db: &mut ty_project::TestDb, file: File, offset: TextSize) -> Self {
-            // Expected types for string-literal completions are only collected for open files.
-            db.project().open_file(db, file);
-
-            Self {
-                file,
-                offset,
-                source: source_text(db, file),
-                parsed: parsed_module(db, db.program_file(file).python_file(db)).load(db),
-            }
-        }
-    }
-
     #[derive(Default)]
     pub(super) struct CursorTestBuilder {
         /// A list of source files, corresponding to the
@@ -542,7 +526,7 @@ mod tests {
                 db.set_python_version(python_version);
             }
 
-            let mut cursor = None;
+            let mut cursor: Option<Cursor> = None;
             for &Source {
                 ref path,
                 ref contents,
@@ -575,7 +559,19 @@ mod tests {
                         "found more than one source that contains `<CURSOR>`"
                     );
 
-                    cursor = Some((file, offset));
+                    // The cursor file is open in the editor; expected types for
+                    // string-literal completions are only collected for open files.
+                    db.project().open_file(&mut db, file);
+
+                    let source = source_text(&db, file);
+                    let parsed =
+                        parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+                    cursor = Some(Cursor {
+                        file,
+                        offset,
+                        parsed,
+                        source,
+                    });
                 }
             }
 
@@ -589,10 +585,9 @@ mod tests {
 
             let insta_settings_guard = insta_settings.bind_to_scope();
 
-            let (file, offset) = cursor.expect("at least one source to contain `<CURSOR>`");
             CursorTest {
-                cursor: Cursor::open(&mut db, file, offset),
                 db,
+                cursor: cursor.expect("at least one source to contain `<CURSOR>`"),
                 _insta_settings_guard: insta_settings_guard,
             }
         }
@@ -685,7 +680,7 @@ mod tests {
             db.files()
                 .try_add_root(&db, &site_packages_path, FileRootKind::SearchPath);
 
-            let mut cursor = None;
+            let mut cursor: Option<Cursor> = None;
             for &Source {
                 ref path,
                 ref contents,
@@ -705,7 +700,19 @@ mod tests {
                         "found more than one source that contains `<CURSOR>`"
                     );
 
-                    cursor = Some((file, offset));
+                    // The cursor file is open in the editor; expected types for
+                    // string-literal completions are only collected for open files.
+                    db.project().open_file(&mut db, file);
+
+                    let source = source_text(&db, file);
+                    let parsed =
+                        parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+                    cursor = Some(Cursor {
+                        file,
+                        offset,
+                        parsed,
+                        source,
+                    });
                 }
             }
 
@@ -715,10 +722,9 @@ mod tests {
 
             let insta_settings_guard = insta_settings.bind_to_scope();
 
-            let (file, offset) = cursor.expect("at least one source to contain `<CURSOR>`");
             CursorTest {
-                cursor: Cursor::open(&mut db, file, offset),
                 db,
+                cursor: cursor.expect("at least one source to contain `<CURSOR>`"),
                 _insta_settings_guard: insta_settings_guard,
             }
         }

@@ -80,10 +80,17 @@ pub trait Db: salsa::Database {
     fn files(&self) -> &Files;
 
     /// Returns whether to check `file` for diagnostics.
-    ///
-    /// This runs during parsing, so it must not depend on [`parsed::parsed_module()`].
     fn should_check_file(&self, _file: File) -> bool {
         true
+    }
+
+    /// Returns whether to keep the tokens from the initial parse of `file`.
+    ///
+    /// Databases can approximate [`Self::should_check_file`] when deciding which
+    /// files to check would require indexing the project. This runs during
+    /// parsing, so it must not depend on [`parsed::parsed_module()`].
+    fn should_retain_tokens(&self, file: File) -> bool {
+        self.should_check_file(file)
     }
 }
 

@@ -691,6 +691,11 @@ impl SourceDb for ProjectDatabase {
         self.project
             .is_some_and(|_| crate::should_check_file(self, file))
     }
+
+    fn should_retain_tokens(&self, file: File) -> bool {
+        self.project
+            .is_some_and(|project| project.should_retain_tokens(self, file))
+    }
 }
 
 #[salsa::db]
@@ -879,6 +884,10 @@ pub(crate) mod testing {
 
         fn should_check_file(&self, file: File) -> bool {
             crate::should_check_file(self, file)
+        }
+
+        fn should_retain_tokens(&self, file: File) -> bool {
+            self.project().should_retain_tokens(self, file)
         }
     }
 
