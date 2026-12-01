@@ -305,6 +305,11 @@ impl<'db> UnionType<'db> {
         let env = &ProgramEnvironment::from_program(program);
         // Expose both alias forms without expanding aliases inside containers during reduction.
         let mut builder = UnionBuilder::new(db, env).unpack_aliases(false);
+        self.visit_expanded_elements(db, |element| builder.add_in_place(element));
+        builder.build()
+    }
+
+    fn visit_expanded_elements(self, db: &'db dyn Db, mut visit: impl FnMut(Type<'db>)) {
         let mut pending = vec![Type::Union(self)];
         let mut seen = FxHashSet::default();
         while let Some(element) = pending.pop() {
@@ -313,10 +318,9 @@ impl<'db> UnionType<'db> {
             }
             match element.resolve_type_alias(db) {
                 Type::Union(union) => pending.extend(union.elements(db).iter().rev().copied()),
-                resolved => builder.add_in_place(resolved),
+                resolved => visit(resolved),
             }
         }
-        builder.build()
     }
 
     pub(crate) fn from_elements_cycle_recovery<I, T>(
@@ -608,6 +612,44 @@ impl<'db> UnionType<'db> {
             _ if new.len() == current.len() => Type::Union(self),
             _ => Type::Union(UnionType::new(db, new, self.recursively_defined(db))),
         }
+    }
+
+    /// Filter individual alternatives inside aliases before simplifying the union. For example,
+    /// combining all the literals of an enum first would lose each member's distinct `name`.
+    pub(super) fn filter_expanding_aliases(
+        self,
+        db: &'db dyn Db,
+        env: &ProgramEnvironment<'db>,
+        mut keep: impl FnMut(&Type<'db>) -> bool,
+    ) -> Type<'db> {
+        if !self.has_aliases(db) {
+            return self.filter(db, keep);
+        }
+
+        let mut retained = Vec::new();
+        let mut removed = false;
+        self.visit_expanded_elements(db, |element| {
+            if keep(&element) {
+                retained.push(element);
+            } else {
+                removed = true;
+            }
+        });
+
+        // `keep` accepted every alternative, including the direct members that weren't
+        // aliases. Return the original union so callers can tell that nothing narrowed.
+        if !removed {
+            return Type::Union(self);
+        }
+
+        OrderedUnionInput::new(
+            db,
+            env.program(db),
+            retained.into_boxed_slice(),
+            false,
+            self.recursively_defined(db),
+        )
+        .normalize(db)
     }
 
     pub(crate) fn map_with_boundness(
