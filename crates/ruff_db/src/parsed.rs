@@ -37,7 +37,7 @@ pub fn parsed_module(db: &dyn Db, file: PythonFile<'_>) -> ParsedModule {
     let python_version = file.python_version(db);
     let _span = tracing::trace_span!("parsed_module", ?source_file, %python_version).entered();
 
-    let parsed = parsed_module_impl(db, source_file, python_version);
+    let parsed = parse_and_index(db, source_file, python_version, ParseRequest::Syntax);
 
     ParsedModule::new(source_file, python_version, parsed)
 }
@@ -61,7 +61,7 @@ pub struct ModuleTokens<'db> {
 impl ModuleTokens<'_> {
     /// Loads the tokens, keeping their indexed module alive until the guard is dropped.
     pub fn load(&self, db: &dyn Db) -> ModuleTokensRef {
-        let indexed = self.module.load(db).indexed;
+        let indexed = self.module.load_indexed(db, ParseRequest::Tokens);
         // Only the caller that fills the cache reads the source here. Every caller
         // already depends on `parsed_module`, so an edit invalidates the cached
         // tokens even for queries that found them initialized. Vendored files
@@ -105,10 +105,17 @@ fn parse_options(db: &dyn Db, file: File, target_version: PythonVersion) -> Pars
     ParseOptions::from(file.source_type(db)).with_target_version(target_version)
 }
 
-fn parsed_module_impl(
+/// What the caller needs if we have to parse the module.
+enum ParseRequest {
+    Syntax,
+    Tokens,
+}
+
+fn parse_and_index(
     db: &dyn Db,
     file: File,
     target_version: PythonVersion,
+    request: ParseRequest,
 ) -> Arc<indexed::IndexedModule> {
     // A bundled stub's AST is often enough for type inference. Only cache its decompressed
     // source if a caller asks for the text itself.
@@ -119,17 +126,24 @@ fn parsed_module_impl(
     };
     let options = parse_options(db, file, target_version);
 
-    // Each cell parses independently. Reparsing the concatenated source could
-    // let a later cell mask a syntax error in an earlier one.
-    let parsed = if let Some(notebook) = source.as_notebook() {
-        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
-    } else {
-        parse_unchecked(&source, options)
-            .try_into_module()
-            .expect("PySourceType always parses into a module")
+    if let Some(notebook) = source.as_notebook() {
+        // Each cell parses independently. Keep its tokens because reparsing the
+        // concatenated source could mask a syntax error in an earlier cell.
+        let (syntax, tokens) =
+            parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
+                .into_parts();
+        return indexed::IndexedModule::new(syntax, Some(tokens));
+    }
+
+    let (syntax, tokens) = parse_unchecked(&source, options)
+        .try_into_module()
+        .expect("PySourceType always parses into a module")
+        .into_parts();
+    let tokens = match request {
+        ParseRequest::Syntax => db.should_retain_tokens(file).then_some(tokens),
+        ParseRequest::Tokens => Some(tokens),
     };
-    let retain_tokens = source.is_notebook() || db.should_retain_tokens(file);
-    indexed::IndexedModule::new(parsed, retain_tokens)
+    indexed::IndexedModule::new(syntax, tokens)
 }
 
 pub fn parsed_string_annotation(
@@ -197,28 +211,29 @@ impl ParsedModule {
     /// Note that holding on to the reference will prevent garbage collection
     /// of the AST. This method will reparse the module if it has been collected.
     pub fn load(&self, db: &dyn Db) -> ParsedModuleRef {
-        let parsed = match self.inner.load_full() {
-            Some(parsed) => parsed,
-            None => {
-                // Re-parse the file.
-                let parsed = parsed_module_impl(db, self.file, self.python_version);
-                tracing::debug!(
-                    "File `{}` was reparsed after being collected in the current Salsa revision",
-                    self.file.path(db)
-                );
-
-                self.inner.store(Some(parsed.clone()));
-                parsed
-            }
-        };
-
         ParsedModuleRef {
-            indexed: parsed,
+            indexed: self.load_indexed(db, ParseRequest::Syntax),
             #[cfg(debug_assertions)]
             file: self.file,
             #[cfg(debug_assertions)]
             python_version: self.python_version,
         }
+    }
+
+    /// If the AST was cleared, keep the tokens from reparsing it when the
+    /// caller needs them. Otherwise a token request would parse the file twice.
+    fn load_indexed(&self, db: &dyn Db, request: ParseRequest) -> Arc<indexed::IndexedModule> {
+        if let Some(indexed) = self.inner.load_full() {
+            return indexed;
+        }
+
+        let indexed = parse_and_index(db, self.file, self.python_version, request);
+        tracing::debug!(
+            "File `{}` was reparsed after being collected in the current Salsa revision",
+            self.file.path(db)
+        );
+        self.inner.store(Some(indexed.clone()));
+        indexed
     }
 
     /// Loads the parsed module and simultaneously notes whether the underlying
@@ -680,17 +695,8 @@ mod indexed {
     }
 
     impl IndexedModule {
-        /// Create a new [`IndexedModule`] from the given AST.
-        pub fn new(parsed: Parsed<ModModule>, retain_tokens: bool) -> Arc<Self> {
-            let (parsed, mut tokens) = parsed.into_parts();
-            let tokens = if retain_tokens {
-                tokens.shrink_to_fit();
-                OnceLock::from(tokens)
-            } else {
-                drop(tokens);
-                OnceLock::new()
-            };
-
+        /// Index the syntax tree and cache any tokens retained from the initial parse.
+        pub(super) fn new(parsed: ParsedSyntax<ModModule>, tokens: Option<Tokens>) -> Arc<Self> {
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -698,7 +704,14 @@ mod indexed {
                 overflowed: false,
             };
 
-            let mut inner = Arc::new(IndexedModule {
+            let tokens = match tokens {
+                Some(mut tokens) => {
+                    tokens.shrink_to_fit();
+                    OnceLock::from(tokens)
+                }
+                None => OnceLock::new(),
+            };
+            let mut inner = Arc::new(Self {
                 parsed,
                 tokens,
                 index: IndexedNodes::default(),
@@ -982,7 +995,8 @@ mod indexed {
         #[should_panic(expected = "index out of bounds: the len is 65 but the index is 65")]
         fn indexed_nodes_chunk_boundary() {
             let parsed = ruff_python_parser::parse_module(&"pass\n".repeat(65)).unwrap();
-            let indexed = IndexedModule::new(parsed, true);
+            let (syntax, _) = parsed.into_parts();
+            let indexed = IndexedModule::new(syntax, None);
 
             assert_eq!(indexed.index.len(), 65);
             assert_eq!(indexed.index.get(63).1, RootNodeKind::Stmt);
@@ -1016,7 +1030,8 @@ class C[T](Base, metaclass=Meta):
 "#,
             )
             .expect("test source should parse");
-            let indexed = IndexedModule::new(parsed, true);
+            let (syntax, _) = parsed.into_parts();
+            let indexed = IndexedModule::new(syntax, None);
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -1063,7 +1078,7 @@ mod tests {
     use crate::Db;
     use crate::PythonFile;
     use crate::files::{system_path_to_file, vendored_path_to_file};
-    use crate::parsed::{module_tokens, parsed_module};
+    use crate::parsed::{ParseRequest, module_tokens, parsed_module};
     use crate::source::source_text;
     use crate::system::{
         DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemVirtualPath,
@@ -1110,6 +1125,21 @@ mod tests {
         let reloaded = module_tokens(&db, file).load(&db);
         assert!(!std::sync::Arc::ptr_eq(&tokens.indexed, &reloaded.indexed));
         assert_eq!(*tokens, *reloaded);
+        Ok(())
+    }
+
+    #[test]
+    fn token_request_reuses_tokens_from_reloading_a_cleared_module() -> crate::system::Result<()> {
+        let mut db = TestDb::with_deferred_tokens();
+        db.write_file("dependency.py", "x = 10")?;
+        let file = system_path_to_file(&db, "dependency.py").unwrap();
+        let file = PythonFile::new(&db, file, PythonVersion::latest_ty());
+        let module = parsed_module(&db, file);
+        assert!(module.load(&db).indexed.tokens.get().is_none());
+
+        module.clear();
+        let reloaded = module.load_indexed(&db, ParseRequest::Tokens);
+        assert!(reloaded.tokens.get().is_some());
         Ok(())
     }
 
