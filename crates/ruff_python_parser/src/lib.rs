@@ -290,12 +290,6 @@ pub fn parse_unchecked(source: &str, options: ParseOptions) -> Parsed<Mod> {
     Parser::new(source, options).parse()
 }
 
-/// Returns the same syntax and diagnostics as [`parse_unchecked`], but drops
-/// the token buffer once the parser has finished using it for error recovery.
-pub fn parse_syntax_unchecked(source: &str, options: ParseOptions) -> ParsedSyntax<Mod> {
-    Parser::new(source, options).parse_raw().map_tokens(drop)
-}
-
 /// Parse the given Python source code using the specified [`PySourceType`].
 pub fn parse_unchecked_source(source: &str, source_type: PySourceType) -> Parsed<ModModule> {
     // SAFETY: Safe because `PySourceType` always parses to a `ModModule`
@@ -380,7 +374,6 @@ pub fn parse_cells_unchecked(
     }
 
     body.shrink_to_fit();
-    tokens.shrink_to_fit();
     errors.shrink_to_fit();
     unsupported_syntax_errors.shrink_to_fit();
 
@@ -427,15 +420,6 @@ impl<T> Parsed<T> {
 }
 
 impl<T, S> Parsed<T, S> {
-    fn map_tokens<U>(self, f: impl FnOnce(S) -> U) -> Parsed<T, U> {
-        Parsed {
-            syntax: self.syntax,
-            tokens: f(self.tokens),
-            errors: self.errors,
-            unsupported_syntax_errors: self.unsupported_syntax_errors,
-        }
-    }
-
     /// Returns the syntax node represented by this parsed output.
     pub fn syntax(&self) -> &T {
         &self.syntax

@@ -1,5 +1,5 @@
 use std::fmt::Formatter;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use get_size2::{GetSize, GetSizeTracker};
@@ -10,7 +10,7 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::{
     ParseError, ParseErrorType, ParseOptions, Parsed, ParsedSyntax, parse_cells_unchecked,
-    parse_string_annotation, parse_syntax_unchecked, parse_unchecked,
+    parse_string_annotation, parse_unchecked,
 };
 
 use crate::files::File;
@@ -73,7 +73,8 @@ impl ModuleTokens<'_> {
             // would not reproduce the tokens that correspond to this AST.
             let source = source_text(db, file);
             let options = parse_options(db, file, self.module.python_version);
-            let (_, tokens) = parse_unchecked(&source, options).into_parts();
+            let (_, mut tokens) = parse_unchecked(&source, options).into_parts();
+            tokens.shrink_to_fit();
             tokens
         });
         ModuleTokensRef { indexed }
@@ -120,24 +121,15 @@ fn parsed_module_impl(
 
     // Each cell parses independently. Reparsing the concatenated source could
     // let a later cell mask a syntax error in an earlier one.
-    if let Some(notebook) = source.as_notebook() {
-        return indexed::IndexedModule::new(parse_cells_unchecked(
-            &source,
-            notebook.cell_offsets().content_ranges(),
-            &options,
-        ));
-    }
-
-    let (parsed, tokens) = if db.should_check_file(file) {
-        let (parsed, tokens) = parse_unchecked(&source, options).into_parts();
-        (parsed, OnceLock::from(tokens))
+    let parsed = if let Some(notebook) = source.as_notebook() {
+        parse_cells_unchecked(&source, notebook.cell_offsets().content_ranges(), &options)
     } else {
-        (parse_syntax_unchecked(&source, options), OnceLock::new())
+        parse_unchecked(&source, options)
+            .try_into_module()
+            .expect("PySourceType always parses into a module")
     };
-    let module = parsed
-        .try_into_module()
-        .expect("PySourceType always parses into a module");
-    indexed::IndexedModule::from_parts(module, tokens)
+    let retain_tokens = source.is_notebook() || db.should_check_file(file);
+    indexed::IndexedModule::new(parsed, retain_tokens)
 }
 
 pub fn parsed_string_annotation(
@@ -689,15 +681,16 @@ mod indexed {
 
     impl IndexedModule {
         /// Create a new [`IndexedModule`] from the given AST.
-        pub fn new(parsed: Parsed<ModModule>) -> Arc<Self> {
-            let (parsed, tokens) = parsed.into_parts();
-            Self::from_parts(parsed, OnceLock::from(tokens))
-        }
+        pub fn new(parsed: Parsed<ModModule>, retain_tokens: bool) -> Arc<Self> {
+            let (parsed, mut tokens) = parsed.into_parts();
+            let tokens = if retain_tokens {
+                tokens.shrink_to_fit();
+                OnceLock::from(tokens)
+            } else {
+                drop(tokens);
+                OnceLock::new()
+            };
 
-        pub(super) fn from_parts(
-            parsed: ParsedSyntax<ModModule>,
-            tokens: OnceLock<Tokens>,
-        ) -> Arc<Self> {
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
@@ -989,7 +982,7 @@ mod indexed {
         #[should_panic(expected = "index out of bounds: the len is 65 but the index is 65")]
         fn indexed_nodes_chunk_boundary() {
             let parsed = ruff_python_parser::parse_module(&"pass\n".repeat(65)).unwrap();
-            let indexed = IndexedModule::new(parsed);
+            let indexed = IndexedModule::new(parsed, true);
 
             assert_eq!(indexed.index.len(), 65);
             assert_eq!(indexed.index.get(63).1, RootNodeKind::Stmt);
@@ -1023,7 +1016,7 @@ class C[T](Base, metaclass=Meta):
 "#,
             )
             .expect("test source should parse");
-            let indexed = IndexedModule::new(parsed);
+            let indexed = IndexedModule::new(parsed, true);
             let mut visitor = Visitor {
                 nodes: Some(IndexedNodesBuilder::new()),
                 index: 0,
