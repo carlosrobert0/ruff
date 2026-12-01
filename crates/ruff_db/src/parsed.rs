@@ -10,7 +10,7 @@ use ruff_python_ast::{
 };
 use ruff_python_parser::{
     ParseError, ParseErrorType, ParseOptions, Parsed, ParsedSyntax, parse_cells_unchecked,
-    parse_string_annotation, parse_unchecked,
+    parse_string_annotation, parse_syntax_unchecked, parse_unchecked,
 };
 
 use crate::files::File;
@@ -128,8 +128,7 @@ fn parsed_module_impl(
         let (parsed, tokens) = parse_unchecked(&source, options).into_parts();
         (parsed, OnceLock::from(tokens))
     } else {
-        let (parsed, _) = parse_unchecked(&source, options).into_parts();
-        (parsed, OnceLock::new())
+        (parse_syntax_unchecked(&source, options), OnceLock::new())
     };
     let module = parsed
         .try_into_module()

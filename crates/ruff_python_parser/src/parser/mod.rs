@@ -5,7 +5,7 @@ use std::str::FromStr;
 use bitflags::bitflags;
 use hashbrown::HashSet;
 use ruff_python_ast::name::Name;
-use ruff_python_ast::token::TokenKind;
+use ruff_python_ast::token::{Token, TokenKind};
 use ruff_python_ast::{
     Alias, AtomicNodeIndex, ElifElseClause, Expr, Int, IpyEscapeKind, Keyword, Mod, ModExpression,
     ModModule, ParameterWithDefault, Stmt, StringFlags,
@@ -160,7 +160,16 @@ impl<'src> Parser<'src> {
     }
 
     /// Consumes the [`Parser`] and returns the parsed [`Parsed`].
-    pub(crate) fn parse(mut self) -> Parsed<Mod> {
+    pub(crate) fn parse(self) -> Parsed<Mod> {
+        self.parse_raw().map_tokens(|mut tokens| {
+            tokens.shrink_to_fit();
+            Tokens::new(tokens)
+        })
+    }
+
+    /// Leaves the token buffer at its original capacity so callers can discard
+    /// it without first reallocating it.
+    pub(super) fn parse_raw(mut self) -> Parsed<Mod, Vec<Token>> {
         let syntax = self.maybe_grow_stack(|parser| match parser.options.mode {
             Mode::Expression | Mode::ParenthesizedExpression => {
                 Mod::Expression(parser.parse_single_expression())
@@ -229,7 +238,7 @@ impl<'src> Parser<'src> {
         }
     }
 
-    fn finish(self, syntax: Mod) -> Parsed<Mod> {
+    fn finish(self, syntax: Mod) -> Parsed<Mod, Vec<Token>> {
         assert_eq!(
             self.current_token_kind(),
             TokenKind::EndOfFile,
@@ -245,7 +254,7 @@ impl<'src> Parser<'src> {
         if lex_errors.is_empty() {
             return Parsed {
                 syntax,
-                tokens: Tokens::new(tokens),
+                tokens,
                 errors: parse_errors,
                 unsupported_syntax_errors: self.unsupported_syntax_errors,
             };
@@ -277,7 +286,7 @@ impl<'src> Parser<'src> {
 
         Parsed {
             syntax,
-            tokens: Tokens::new(tokens),
+            tokens,
             errors: merged,
             unsupported_syntax_errors: self.unsupported_syntax_errors,
         }
