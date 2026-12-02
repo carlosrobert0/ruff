@@ -2123,6 +2123,73 @@ reveal_type(Answer.name)  # revealed: Literal[Answer.name]
 reveal_type(Answer.value)  # revealed: Literal[Answer.value]
 ```
 
+## Return annotations referring to an automatically generated value
+
+### Calling the generator first
+
+The member's value depends on the generator's signature. An invalid annotation should still be
+reported, and subsequent assignments and attribute accesses should be checked.
+
+```py
+from enum import Enum, auto
+
+class E(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values) -> "type[E.A.value]":  # error: [invalid-type-form]
+        return int
+
+    A = auto()
+
+E._generate_next_value_("B", 1, 1, [])
+bad: str = 1  # error: [invalid-assignment]
+n: E.A.value = 1  # error: [invalid-type-form]
+reveal_type(n)  # revealed: Literal[1]
+n.upper()  # error: [missing-attribute]
+```
+
+### Accessing the value before the generator
+
+```py
+from enum import Enum, auto
+
+class E(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values) -> "type[E.A.value]":  # error: [invalid-type-form]
+        return int
+
+    A = auto()
+
+n: E.A.value = 1  # error: [invalid-type-form]
+reveal_type(n)  # revealed: Literal[1]
+n.upper()  # error: [missing-attribute]
+```
+
+### The type of the value
+
+```py
+from enum import Enum, auto
+from ty_extensions._internal import TypeOf
+
+class E(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values) -> "TypeOf[E.A.value]":
+        return 1
+
+    A = auto()
+
+E._generate_next_value_("B", 1, 1, [])
+bad: str = 1  # error: [invalid-assignment]
+
+class F(Enum):
+    @staticmethod
+    def _generate_next_value_(name, start, count, last_values) -> "int | TypeOf[F.A.value]":
+        return 1
+
+    A = auto()
+
+reveal_type(F.A.value)  # revealed: int
+```
+
 ## Enum classes as collection protocols
 
 An enum class is a container because `EnumMeta.__contains__` accepts any object. Consequently, the

@@ -393,6 +393,19 @@ impl<'db> UnionType<'db> {
         tcx: TypeContext<'db>,
         visitor: &ApplyTypeMappingVisitor<'_, 'db>,
     ) -> Type<'db> {
+        // Applying a bound can make a recursive field appear redundant.
+        // Retain it until the enclosing return recognizes its own input.
+        if matches!(type_mapping, TypeMapping::Materialize(_))
+            && Type::Union(self).contains_return_field(db, visitor.env)
+        {
+            return Self::from_elements_cycle_recovery(
+                db,
+                visitor.env,
+                self.elements(db)
+                    .iter()
+                    .map(|t| t.apply_type_mapping_impl(db, type_mapping, tcx, visitor)),
+            );
+        }
         if type_mapping.is_structural() {
             Type::Union(UnionType::new(
                 db,
@@ -699,6 +712,15 @@ impl<'db> UnionType<'db> {
             .or_recursively_defined(self.recursively_defined(db));
         let mut empty = true;
         for ty in self.elements(db) {
+            // Materializing a recovered field retains its reference.
+            // It must not displace a separately supplied union member.
+            if matches!(ty, Type::Divergent(d) if d.flags().contains(super::DivergentFlags::RECOVERED))
+                || ty.is_return_estimate()
+            {
+                builder.add_in_place(*ty);
+                empty = false;
+                continue;
+            }
             if nested {
                 // list[T | Divergent] => list[Divergent]
                 let ty = ty.recursive_type_normalized_impl(db, env, div, nested)?;

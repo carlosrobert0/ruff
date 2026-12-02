@@ -49,7 +49,7 @@ use crate::types::enums::EnumComplement;
 use crate::types::set_theoretic::expand_intersection_typevars_and_newtypes;
 use crate::types::visitor::any_over_type;
 use crate::types::{
-    BytesLiteralType, ClassLiteral, EnumLiteralType, IntersectionType, KnownClass,
+    BytesLiteralType, ClassLiteral, DivergentFlags, EnumLiteralType, IntersectionType, KnownClass,
     KnownInstanceType, LiteralValueType, LiteralValueTypeKind, NegativeIntersectionElements,
     StringLiteralType, SubclassOfType, Type, TypePair, TypeVarBoundOrConstraints, UnionType,
 };
@@ -650,7 +650,7 @@ const MAX_RECURSIVE_UNION_LITERALS: usize = 5;
 /// We set a large limit for union and enum literals.
 /// Huge enums and string literal sets are not uncommon (especially in generated code), and it's annoying
 /// if reachability analysis etc. fails when analysing these enums.
-const MAX_NON_RECURSIVE_UNION_LITERALS: usize = 8192;
+pub(in crate::types) const MAX_NON_RECURSIVE_UNION_LITERALS: usize = 8192;
 #[derive(Clone)]
 pub(crate) struct UnionBuilder<'db> {
     elements: Vec<UnionElement<'db>>,
@@ -765,6 +765,12 @@ impl<'db> UnionBuilder<'db> {
     fn collapse_to_object(&mut self) {
         self.elements.clear();
         self.elements.push(UnionElement::Type(Type::object()));
+    }
+
+    pub(in crate::types) fn contains_explicit(&self, value: Type<'db>) -> bool {
+        self.elements
+            .iter()
+            .any(|item| matches!(item, UnionElement::Type(v) if *v == value))
     }
 
     fn widen_literal_types(&mut self, seen_aliases: &mut Vec<Type<'db>>) {
@@ -1286,6 +1292,11 @@ impl<'db> UnionBuilder<'db> {
                 return;
             }
 
+            // Distinct pending return references can have the same lower bound.
+            // Both dependencies must survive until they have been resolved.
+            if ty.is_return_estimate() && element_type.is_return_estimate() {
+                continue;
+            }
             if Self::is_incomparable_for_union(db, ty, element_type) {
                 continue;
             }
@@ -1826,6 +1837,11 @@ impl<'db> IntersectionBuilder<'db> {
                         ty
                     };
                 for inner in &mut self.intersections {
+                    // Don't accumulate sets of pending inputs in distributed
+                    // branches. Their Cartesian product can grow exponentially.
+                    if !self.has_disjunction && inner.combine_return_inputs(ty) {
+                        continue;
+                    }
                     inner.add_positive(db, &self.env, element);
                 }
             }
@@ -1877,6 +1893,19 @@ impl<'db> IntersectionBuilder<'db> {
         match ty {
             Type::TypeAlias(_) | Type::Recursive(_) => {
                 self.add_negative_impl::<L>(ty, seen_aliases)?;
+            }
+            // Keep the grouping of a purely provisional operand. Its complement
+            // can be inverted again when an actual result arrives.
+            Type::Union(_)
+                if ty.only_return_estimates(db)
+                    && self
+                        .intersections
+                        .iter()
+                        .all(|i| i.positive.is_empty() && i.negative.is_empty()) =>
+            {
+                for i in &mut self.intersections {
+                    i.negative.insert(ty);
+                }
             }
             // Retain recursive unions of instance types: their negations expose no positive
             // constraints or literal exclusions, and unfolding during mapping can repeatedly
@@ -1955,9 +1984,20 @@ impl<'db> IntersectionBuilder<'db> {
         UnionType::from_elements(
             db,
             &self.env,
-            self.intersections
-                .into_iter()
-                .map(|inner| inner.build(db, &self.env)),
+            self.intersections.into_iter().map(|inner| {
+                let ty = inner.build(db, &self.env);
+                // A bound consumed in one branch of a disjunction
+                // does not bound the result of the whole expression.
+                if self.has_disjunction
+                    && let Type::Divergent(mut input) = ty
+                {
+                    input
+                        .attributes_mut()
+                        .remove(DivergentFlags::MATERIALIZED_OPERAND);
+                    return Type::Divergent(input);
+                }
+                ty
+            }),
         )
     }
 }
@@ -2110,6 +2150,53 @@ impl<'db> InnerIntersectionBuilder<'db> {
         self.positive.contains(&Type::Never)
     }
 
+    /// Preserve simultaneous positive dependencies while the exact intersection
+    /// is unavailable. A change to any input can supply the next answer.
+    fn combine_return_inputs(&mut self, ty: Type<'db>) -> bool {
+        let eligible = |t: Type<'db>| {
+            t.as_divergent()
+                .is_some_and(|m| m.without_issuance().preserves_empty())
+        };
+        if !eligible(ty) || self.positive.is_empty() || !self.positive.iter().copied().all(eligible)
+        {
+            return false;
+        }
+        if self.positive.len() == 1 {
+            let first = *self.positive.first().unwrap();
+            if ty == first {
+                return true;
+            }
+            self.positive.clear();
+            self.positive.insert(first.intersected_return());
+        }
+        self.positive.insert(ty.intersected_return());
+        true
+    }
+
+    /// The approximation of an intersection can depend on a pending operand
+    /// even when its eventual result is different from that operand.
+    fn constrain_divergent(&mut self, neutral: bool) -> bool {
+        let Some(input) = self.positive.iter().copied().find(Type::is_divergent) else {
+            return false;
+        };
+        if self.positive.len() > 1 {
+            // A set of dependencies was already constrained when it was joined.
+            debug_assert!(self.positive.iter().all(|ty| {
+                ty.as_divergent()
+                    .is_some_and(|m| m.flags().contains(DivergentFlags::STRICT))
+            }));
+            return true;
+        }
+        if !neutral {
+            let computed = input.intersected_return();
+            if computed != input {
+                self.positive.clear();
+                self.positive.insert(computed);
+            }
+        }
+        true
+    }
+
     /// Test the underlying value without discarding an unchanged alias from the intersection.
     fn contains_positive(&self, db: &'db dyn Db, ty: Type<'db>) -> bool {
         self.positive.contains(&ty)
@@ -2215,6 +2302,9 @@ impl<'db> InnerIntersectionBuilder<'db> {
             return;
         }
 
+        if let Some(ty) = new_positive.resolve_type_alias(db).recovered_bound() {
+            new_positive = ty;
+        }
         // `T & Never` -> `Never`
         if new_positive.resolve_type_alias(db).is_never() {
             *self = Self::default();
@@ -2231,13 +2321,41 @@ impl<'db> InnerIntersectionBuilder<'db> {
         if self.positive.iter().any(Type::is_pending_narrowing) {
             return;
         }
-        if new_positive.resolve_type_alias(db).is_divergent() {
+        let input = new_positive.resolve_type_alias(db);
+        if input.is_divergent() {
+            // An empty positive operand would suffice to make the intersection
+            // empty. Keep an outstanding request to verify it even when the
+            // other operand is a computation of unknown effect.
+            let offers_empty = |t: Type<'db>| {
+                t.as_divergent().is_some_and(|m| {
+                    m.without_issuance().preserves_empty()
+                        && m.flags().intersects(
+                            DivergentFlags::EMPTY_SOURCE | DivergentFlags::NEVER_ALTERNATIVE,
+                        )
+                })
+            };
+            if input.is_return_estimate()
+                && !offers_empty(input)
+                && self.positive.iter().copied().any(offers_empty)
+            {
+                self.constrain_divergent(false);
+                return;
+            }
+            let constrained = !self.negative.is_empty()
+                || self
+                    .positive
+                    .iter()
+                    .any(|ty| !ty.is_object() && *ty != input);
             *self = Self::default();
-            self.positive.insert(new_positive.resolve_type_alias(db));
+            self.positive.insert(if constrained {
+                input.intersected_return()
+            } else {
+                input
+            });
             return;
         }
         // `Divergent & T` -> `Divergent`
-        if self.positive.iter().any(Type::is_divergent) {
+        if self.constrain_divergent(new_positive.is_object()) {
             return;
         }
 
@@ -2471,15 +2589,26 @@ impl<'db> InnerIntersectionBuilder<'db> {
             return;
         }
 
+        let new_negative = new_negative
+            .resolve_type_alias(db)
+            .recovered_bound()
+            .unwrap_or(new_negative);
         // `Divergent & ~T` -> `Divergent`.
-        if self.positive.iter().any(Type::is_divergent) && !new_negative.is_pending_narrowing() {
-            debug_assert_eq!(self.positive.len(), 1, "`Divergent` should be alone");
+        if !new_negative.is_pending_narrowing()
+            && self.constrain_divergent(new_negative == Type::Never)
+        {
             return;
         }
 
         if let Some(negated_divergent) = new_negative.resolve_type_alias(db).negated_divergent() {
+            let constrained =
+                !self.negative.is_empty() || self.positive.iter().any(|t| !t.is_object());
             *self = Self::default();
-            self.positive.insert(negated_divergent);
+            self.positive.insert(if constrained {
+                negated_divergent.intersected_return()
+            } else {
+                negated_divergent
+            });
             return;
         }
 
@@ -2512,7 +2641,7 @@ impl<'db> InnerIntersectionBuilder<'db> {
                 // Adding any of these types to the negative side of an intersection
                 // is equivalent to adding it to the positive side. We do this to
                 // simplify the representation.
-                self.add_positive(db, env, ty);
+                self.add_positive(db, env, ty.computed_return());
             }
             // `bool & ~AlwaysTruthy` -> `bool & Literal[False]`
             Type::AlwaysTruthy if contains_bool() => {
@@ -2697,6 +2826,16 @@ impl<'db> InnerIntersectionBuilder<'db> {
     }
 
     fn build(mut self, db: &'db dyn Db, env: &ProgramEnvironment<'db>) -> Type<'db> {
+        if self.positive.len() > 1
+            && self
+                .positive
+                .first()
+                .is_some_and(|t| t.is_return_estimate())
+        {
+            // Require every remaining input to be empty before treating the
+            // set as Never. None can supply a nonempty result by itself.
+            return UnionType::from_elements_cycle_recovery(db, env, self.positive);
+        }
         if self.has_empty_enum_complement(db, env) {
             return Type::Never;
         }
