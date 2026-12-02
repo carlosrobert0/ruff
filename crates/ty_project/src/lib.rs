@@ -1232,6 +1232,7 @@ mod tests {
     use ruff_db::system::{DbWithTestSystem, DbWithWritableSystem as _, SystemPath, SystemPathBuf};
     use ruff_db::testing::assert_function_query_was_not_run;
     use salsa::Setter as _;
+    use salsa::plumbing::AsId;
     use ty_python_core::semantic_index;
     use ty_python_semantic::Db as _;
     use ty_python_semantic::types::check_types;
@@ -1348,6 +1349,30 @@ mod tests {
         check_index(&db, true);
         project.close_file(&mut db, file);
         check_index(&db, false);
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_stub_preserves_parameter_identity() -> anyhow::Result<()> {
+        let metadata = ProjectMetadata::new("test", SystemPathBuf::from("/project"));
+        let mut db = TestDb::new(metadata);
+        let path = "/deps/library.pyi";
+        db.write_file(path, "def f(x: int) -> None: ...")?;
+        let file = system_path_to_file(&db, path)?;
+        let module = parsed_module(&db, db.program_file(file).python_file(&db)).load(&db);
+        let function = module.suite()[0].as_function_def_stmt().unwrap();
+        let parameter_id = |db: &TestDb| {
+            semantic_index(db, db.program_file(file))
+                .expect_single_definition(db, &function.parameters.args[0])
+                .as_id()
+        };
+
+        let project = db.project();
+        let original = parameter_id(&db);
+        project.open_file(&mut db, file);
+        assert_eq!(parameter_id(&db), original);
+        project.close_file(&mut db, file);
+        assert_eq!(parameter_id(&db), original);
         Ok(())
     }
 
