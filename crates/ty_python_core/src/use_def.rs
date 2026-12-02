@@ -1022,6 +1022,12 @@ pub(super) struct StubParameter<'db> {
     pub(super) annotated: bool,
 }
 
+#[derive(Debug)]
+pub(super) enum StubParameters<'db> {
+    Eager(Vec<StubParameter<'db>>),
+    Deferred,
+}
+
 impl StubParameterLayout {
     /// Returns the annotation pattern in definition order. A repeated symbol shadows an
     /// earlier parameter, so the annotation pattern alone cannot describe that scope.
@@ -1073,7 +1079,7 @@ pub(super) struct UseDefMaps<'db> {
 enum ScopeMap<'db> {
     Leaf,
     Building(Box<UseDefMapBuilder<'db>>),
-    Finished(Arc<UseDefMap<'db>>),
+    Finished(Option<Arc<UseDefMap<'db>>>),
 }
 
 impl<'db> UseDefMaps<'db> {
@@ -1109,7 +1115,7 @@ impl<'db> UseDefMaps<'db> {
         };
     }
 
-    pub(super) fn finish(mut self) -> FrozenIndexVec<FileScopeId, Arc<UseDefMap<'db>>> {
+    pub(super) fn finish(mut self) -> FrozenIndexVec<FileScopeId, Option<Arc<UseDefMap<'db>>>> {
         self.scopes
             .into_iter()
             .map(|scope| match scope {
@@ -1147,9 +1153,11 @@ impl UseDefMapInterner {
     /// Reuses the layout of an earlier stub in this file when the same parameter positions
     /// have annotations. The first occurrence and signatures with duplicate names build
     /// their binding and declaration tables from the individual parameters.
-    fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Arc<UseDefMap<'db>> {
-        let Some(parameters) = builder.stub_parameters.take() else {
-            return Arc::new(builder.finish(self));
+    fn finish<'db>(&mut self, mut builder: UseDefMapBuilder<'db>) -> Option<Arc<UseDefMap<'db>>> {
+        let parameters = match builder.stub_parameters.take() {
+            None => return Some(Arc::new(builder.finish(self))),
+            Some(StubParameters::Deferred) => return None,
+            Some(StubParameters::Eager(parameters)) => parameters,
         };
         let shape = StubParameterLayout::key(&parameters);
         if let Some(layout) = shape
@@ -1158,7 +1166,7 @@ impl UseDefMapInterner {
         {
             let reachability =
                 ScopeReachability::new(builder.range_reachability, builder.reachability);
-            return Arc::new(layout.instantiate(parameters, reachability));
+            return Some(Arc::new(layout.instantiate(parameters, reachability)));
         }
 
         builder.record_stub_parameters(parameters);
@@ -1173,7 +1181,7 @@ impl UseDefMapInterner {
                 },
             );
         }
-        map
+        Some(map)
     }
 
     /// Freeze the table only when it cannot share storage with an earlier scope.
@@ -1244,6 +1252,14 @@ pub enum ApplicableConstraints<'map, 'db> {
 }
 
 impl<'db> UseDefMap<'db> {
+    pub(super) fn for_stub_parameters(
+        parameters: impl IntoIterator<Item = StubParameter<'db>>,
+    ) -> Self {
+        let mut builder = UseDefMapBuilder::new(ScopeKind::Function);
+        builder.record_stub_parameters(parameters);
+        builder.finish(&mut UseDefMapInterner::default())
+    }
+
     fn constraint_tables(&self) -> &ConstraintTables<'db> {
         self.constraint_tables
             .as_deref()
@@ -2674,7 +2690,7 @@ pub(super) struct SingleSymbolSnapshot {
 
 #[derive(Debug)]
 pub(super) struct UseDefMapBuilder<'db> {
-    pub(super) stub_parameters: Option<Vec<StubParameter<'db>>>,
+    pub(super) stub_parameters: Option<StubParameters<'db>>,
     /// Append-only history of declarations and bindings, including their usage state.
     all_definitions: IndexVec<ScopedDefinitionId, DefinitionEntry<'db>>,
 
@@ -3810,7 +3826,7 @@ impl<'db> UseDefMapBuilder<'db> {
 
     /// Records deferred stub parameters in definition order so duplicate names retain
     /// their earlier bindings and declarations during construction.
-    fn record_stub_parameters(&mut self, parameters: Vec<StubParameter<'db>>) {
+    fn record_stub_parameters(&mut self, parameters: impl IntoIterator<Item = StubParameter<'db>>) {
         for StubParameter {
             symbol,
             definition,
