@@ -781,34 +781,28 @@ impl<'db, 'c> ConstraintSet<'db, 'c> {
     }
 
     /// Checks a relation collected with all variables inferable in a disposable builder.
+    ///
+    /// On an all-negative path, the only rule that can cause a conflict is a tautology.
+    /// Every other sequent needs a positive premise, and only positive bounds contribute
+    /// to candidate solutions. In a shared builder, discovering those sequents can still
+    /// intern constraints whose order matters to later bounded searches.
     pub(super) fn is_always_satisfied_in_isolation(
         self,
         db: &'db dyn Db,
         env: &ProgramEnvironment<'db>,
     ) -> bool {
-        !self.has_all_negative_counterexample(db)
-            && self.is_always_satisfied(db, env, TypeVarSet::All)
-    }
-
-    /// Look for a counterexample when all variables are inferable.
-    /// On an all-negative path, the only rule that can cause a conflict is a tautology.
-    /// Every other sequent needs a positive premise, and only positive bounds contribute
-    /// to candidate solutions. In a shared builder, discovering those sequents can still
-    /// intern constraints whose order matters to later bounded searches.
-    pub(super) fn has_all_negative_counterexample(self, db: &'db dyn Db) -> bool {
         let diagram = self.diagram().expect("exact relation");
-        if diagram.node.is_terminal() {
-            return false;
-        }
-        let storage = diagram.builder.storage.borrow();
-        diagram
-            .node
-            .all_negative_path_to_false(&storage)
-            .is_some_and(|atoms| {
-                atoms
+        if !diagram.node.is_terminal() {
+            let storage = diagram.builder.storage.borrow();
+            if let Some(atoms) = diagram.node.all_negative_path_to_false(&storage)
+                && atoms
                     .iter()
                     .all(|&atom| !storage.atomic_constraint_data(atom).is_tautology(db))
-            })
+            {
+                return false;
+            }
+        }
+        self.is_always_satisfied(db, env, TypeVarSet::All)
     }
 
     /// Like [`Self::is_always_satisfied`], but returns `None` if the default solution budget is
@@ -6514,6 +6508,90 @@ mod tests {
         }
 
         assert!(positive_results > 0);
+    }
+
+    #[test]
+    fn satisfiability_stops_at_the_first_witness() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let t = create_typevar(db, "T");
+        let int = create_constraint(db, build, t, KnownClass::Int);
+        let str = create_constraint(db, build, t, KnownClass::Str);
+        let either = int.or(db, build, || str);
+
+        // T = int witnesses that the disjunction can hold and its negation can fail.
+        // Three visits suffice to find it, but not to explore the second alternative.
+        for (set, polarity) in [
+            (either, Polarity::Positive),
+            (either.negate(db, build), Polarity::Negative),
+        ] {
+            let check = |visits| {
+                let limits = SolutionLimits::bounded(
+                    SolutionBudget {
+                        visits,
+                        paths: 0,
+                        ..SolutionBudget::default()
+                    },
+                    build.budget,
+                );
+                set.is_unsatisfiable(db, &env, TypeVarSet::All, polarity, limits)
+            };
+            assert_eq!(check(1), Err(ProjectionError::TraversalBudgetExceeded));
+            assert_eq!(check(3), Ok(false));
+        }
+
+        assert_eq!(
+            bounded_path_bounds(db, build.budget, either, TypeVarSet::All, usize::MAX, 3),
+            Err(ProjectionError::TraversalBudgetExceeded)
+        );
+    }
+
+    #[test]
+    fn first_valid_candidate_can_fit_when_the_full_search_exceeds_the_budget() {
+        let db = &setup_db();
+        let env = db.program_environment();
+        let builder = ConstraintSetBuilder::new();
+        let build = builder.unlimited();
+        let int = known_instance(db, KnownClass::Int);
+        let t = create_typevar(db, "T")
+            .map_bound_or_constraints(db, |_| Some(TypeVarBoundOrConstraints::UpperBound(int)));
+
+        // Three independent choices of lower bounds give eight valid paths. The estimate
+        // for visiting all eight exceeds the budget, but the first path fits.
+        let lower = |n| {
+            create_constraint_set_with_bounds(db, &env, build, t, Some(Type::int_literal(n)), None)
+        };
+        let set = [0, 2, 4]
+            .into_iter()
+            .when_all(db, build, |n| lower(n).or(db, build, || lower(n + 1)));
+        let collect = |search| {
+            CandidateSolutions::compute(
+                db,
+                &env,
+                set,
+                TypeVarSet::All,
+                SolutionLimits::bounded(
+                    SolutionBudget {
+                        visits: 40,
+                        ..SolutionBudget::default()
+                    },
+                    build.budget,
+                ),
+                UnspecializedTypeVarPolicy::Ignore,
+                search,
+            )
+        };
+        assert_eq!(
+            collect(CandidateSearch::All(ReportDiagnostics::Yes)),
+            Err(ProjectionError::TraversalBudgetExceeded)
+        );
+        assert_matches!(
+            collect(CandidateSearch::FirstValid(1)),
+            Ok(CandidateSolutions::Constrained(paths))
+                if paths.len() == 1 && matches!(paths[0].validity, SolutionValidity::Valid)
+        );
     }
 
     #[test]

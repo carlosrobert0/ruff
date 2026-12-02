@@ -14,7 +14,7 @@ use crate::{
         cyclic::ActiveRecursionDetector,
         function::OverloadLiteral,
         known_instance::{FunctoolsPartialInstance, MethodWrapperKind},
-        relation::{RelationGoal, TypeRelation, TypeRelationChecker},
+        relation::{TypeRelation, TypeRelationChecker},
         signatures::CallableSignature,
         visitor,
     },
@@ -1192,27 +1192,12 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source: CallableType<'db>,
         target: CallableType<'db>,
     ) -> ConstraintSet<'db, 'c> {
-        self.check_callable_pair_with_goal(db, source, target, RelationGoal::Constraints)
-    }
-
-    pub(super) fn check_callable_pair_with_goal(
-        &self,
-        db: &'db dyn Db,
-        source: CallableType<'db>,
-        target: CallableType<'db>,
-        goal: RelationGoal,
-    ) -> ConstraintSet<'db, 'c> {
         if target.runtime_class(db).is_some()
             && target.runtime_class(db) != source.runtime_class(db)
         {
             return self.never();
         }
-        self.check_callable_signature_pair_inner(
-            db,
-            &source.signatures(db).overloads,
-            &target.signatures(db).overloads,
-            goal,
-        )
+        self.check_callable_signature_pair(db, source.signatures(db), target.signatures(db))
     }
 
     pub(super) fn check_callables_vs_callable(

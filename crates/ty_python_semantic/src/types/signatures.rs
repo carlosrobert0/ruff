@@ -35,8 +35,8 @@ use crate::types::infer::{
     TypeExpressionFlags, infer_deferred_types, infer_function_default_types,
 };
 use crate::types::relation::{
-    HasRelationToVisitor, IsDisjointVisitor, RelationGoal, TypeRelation, TypeRelationChecker,
-    TypeVarEvaluation, try_constraint,
+    HasRelationToVisitor, IsDisjointVisitor, TypeRelation, TypeRelationChecker, TypeVarEvaluation,
+    try_constraint,
 };
 use crate::types::tuple::{Tuple, TupleType, VariableSegment};
 use crate::types::typed_dict::unpacked_typed_dict_from_kwargs_annotation;
@@ -640,12 +640,7 @@ impl<'db> CallableSignature<'db> {
             &signature_relation_visitor,
             &materialization_visitor,
         );
-        checker.check_callable_signature_pair_inner(
-            db,
-            source,
-            &self.overloads,
-            RelationGoal::Constraints,
-        )
+        checker.check_callable_signature_pair_inner(db, source, &self.overloads)
     }
 }
 
@@ -2701,12 +2696,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source: &CallableSignature<'db>,
         target: &CallableSignature<'db>,
     ) -> ConstraintSet<'db, 'c> {
-        self.check_callable_signature_pair_inner(
-            db,
-            &source.overloads,
-            &target.overloads,
-            RelationGoal::Constraints,
-        )
+        self.check_callable_signature_pair_inner(db, &source.overloads, &target.overloads)
     }
 
     /// If both `P` and `Q` capture the same callback, each can specialize its binders
@@ -2792,12 +2782,11 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
 
     /// Implementation of subtyping and assignability between two, possible overloaded, callable
     /// types.
-    pub(super) fn check_callable_signature_pair_inner(
+    fn check_callable_signature_pair_inner(
         &self,
         db: &'db dyn Db,
         source_overloads: &[Signature<'db>],
         target_overloads: &[Signature<'db>],
-        goal: RelationGoal,
     ) -> ConstraintSet<'db, 'c> {
         let has_bare_paramspec = || {
             [source_overloads, target_overloads]
@@ -2840,7 +2829,6 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                     source.as_deref().unwrap_or(source_overloads),
                     target.as_deref().unwrap_or(target_overloads),
                     match_paramspecs,
-                    RelationGoal::Constraints,
                 );
             if has_bare_paramspec() {
                 // A bare P can capture the whole generic signature, including its binders.
@@ -2860,13 +2848,7 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
             let locals = inferable.difference(db, self.inferable);
             return when.reduce_inferable(db, self.env, self.constraints, locals, inferable);
         }
-        self.check_callable_overloads(
-            db,
-            source_overloads,
-            target_overloads,
-            match_paramspecs,
-            goal,
-        )
+        self.check_callable_overloads(db, source_overloads, target_overloads, match_paramspecs)
     }
 
     fn check_callable_overloads(
@@ -2875,7 +2857,6 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
         source_overloads: &[Signature<'db>],
         target_overloads: &[Signature<'db>],
         match_paramspecs: bool,
-        goal: RelationGoal,
     ) -> ConstraintSet<'db, 'c> {
         if match_paramspecs {
             if let ([source], [target]) = (source_overloads, target_overloads) {
@@ -3000,26 +2981,21 @@ impl<'c, 'db> TypeRelationChecker<'_, 'c, 'db> {
                                 db,
                                 std::slice::from_ref(self_signature),
                                 target_overloads,
-                                RelationGoal::Constraints,
                             )
                         })
                 })
             }
 
             // Each target overload must match at least one source signature.
-            (_, _) => goal.when_all(
-                db,
-                self.constraints,
-                target_overloads.iter(),
-                |target_signature| {
+            (_, _) => target_overloads
+                .iter()
+                .when_all(db, self.constraints, |target_signature| {
                     self.check_callable_signature_pair_inner(
                         db,
                         source_overloads,
                         std::slice::from_ref(target_signature),
-                        RelationGoal::Constraints,
                     )
-                },
-            ),
+                }),
         }
     }
 
